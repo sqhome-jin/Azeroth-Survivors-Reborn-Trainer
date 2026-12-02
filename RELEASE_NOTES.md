@@ -1,3 +1,8 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.1.7
+
+- Restore Find on game 0.8.5 by chasing Game pointers from thread stacks, updating player identity/health probes, and keeping the analysed name/stats layout.
+- Log snapshot reject reasons during discovery, and add offline regression coverage for the 0.8.5 plan offsets.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.1.6
 
 - Rename the product to Azeroth Survivor Reborn Trainer for MacOS.

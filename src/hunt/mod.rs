@@ -53,6 +53,7 @@ pub struct Character {
     pub health_candidate: [usize; 2],
     game: usize,
     identity: usize,
+    identity_offset: usize,
 }
 
 fn machine_word(raw: &[u8], offset: usize) -> Option<usize> {
@@ -91,6 +92,27 @@ struct Candidates {
     checks: BTreeMap<(Array, usize), Vec<Guard>>,
     /// Routines that drop the name allocation: `(array, name offset)`.
     drops: BTreeMap<(Array, usize), Vec<Guard>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanSummary {
+    pub build: String,
+    pub array: [usize; 4],
+    pub name: usize,
+    pub stats: usize,
+    pub guards: usize,
+}
+
+/// Offline analysis of a game image for diagnostics and smoke tools.
+pub fn analyze_image(blob: &[u8]) -> io::Result<PlanSummary> {
+    let plan = analyze(blob, &AtomicBool::new(false))?;
+    Ok(PlanSummary {
+        build: plan.build,
+        array: plan.array,
+        name: plan.name,
+        stats: plan.stats,
+        guards: plan.guards.len(),
+    })
 }
 
 fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
@@ -145,83 +167,368 @@ fn plausible_pointer(address: usize) -> bool {
     (0x10000..0x7fff_ffff_f000).contains(&address) && address.is_multiple_of(8)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RejectCounts {
+    bad_header: u32,
+    bad_selected: u32,
+    bad_hero_read: u32,
+    bad_identity: u32,
+    bad_stats_range: u32,
+    bad_health: u32,
+    bad_name: u32,
+    header_drift: u32,
+}
+
+impl RejectCounts {
+    fn record(&mut self, reason: RejectReason) {
+        match reason {
+            RejectReason::BadHeader => self.bad_header += 1,
+            RejectReason::BadSelected => self.bad_selected += 1,
+            RejectReason::BadHeroRead => self.bad_hero_read += 1,
+            RejectReason::BadIdentity => self.bad_identity += 1,
+            RejectReason::BadStatsRange => self.bad_stats_range += 1,
+            RejectReason::BadHealth => self.bad_health += 1,
+            RejectReason::BadName => self.bad_name += 1,
+            RejectReason::HeaderDrift => self.header_drift += 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RejectReason {
+    BadHeader,
+    BadSelected,
+    BadHeroRead,
+    BadIdentity,
+    BadStatsRange,
+    BadHealth,
+    BadName,
+    HeaderDrift,
+}
+
+/// Player identity word on 0.7.x builds. 0.8.x shifted the prefix by 0x18, so
+/// discovery also probes the newer handle/health slots below.
+const IDENTITY_OFFSET: usize = 0xF0;
+const IDENTITY_OFFSET_V085: usize = 0x108;
+const HEALTH_OFFSET: usize = 0xF8;
+const MAX_HEALTH_OFFSET: usize = 0x100;
+const HEALTH_OFFSET_V085: usize = 0x110;
+const MAX_HEALTH_OFFSET_V085: usize = 0x118;
+
+fn snapshot_reject_detail(
+    reader: &Reader,
+    plan: &Plan,
+    game: usize,
+    header: &[u8],
+) -> Option<String> {
+    let [index_offset, _, _, stride] = plan.array;
+    let pointer = machine_word(header, 8)?;
+    let count = machine_word(header, 16)?;
+    let mut index = [0; 8];
+    reader.read(game.checked_add(index_offset)?, &mut index).ok()?;
+    let selected = usize::from_le_bytes(index);
+    let hero = pointer.checked_add(selected.checked_mul(stride)?)?;
+    let mut raw = vec![0; stride.min(plan.stats + 64).max(plan.name + 24)];
+    reader.read(hero, &mut raw).ok()?;
+    let identity = machine_word(&raw, IDENTITY_OFFSET).unwrap_or(0);
+    let health = machine_word(&raw, HEALTH_OFFSET).unwrap_or(0);
+    let max_health = machine_word(&raw, MAX_HEALTH_OFFSET).unwrap_or(0);
+    let capacity = machine_word(&raw, plan.name).unwrap_or(0);
+    let name_ptr = machine_word(&raw, plan.name + 8).unwrap_or(0);
+    let name_len = machine_word(&raw, plan.name + 16).unwrap_or(0);
+    let mut stats = [0usize; 16];
+    for (slot, value) in stats.iter_mut().enumerate() {
+        *value = scalar(&raw, plan.stats + 4 * slot, 4).unwrap_or(usize::MAX);
+    }
+    let mut name_note = String::from("unread");
+    if name_len > 0 && name_len <= 128 && plausible_pointer(name_ptr) {
+        let mut bytes = vec![0; name_len];
+        name_note = match reader.read(name_ptr, &mut bytes) {
+            Err(_) => "read_fail".into(),
+            Ok(()) => match String::from_utf8(bytes.clone()) {
+                Ok(text) => format!("utf8={text:?}"),
+                Err(_) => format!("bad_utf8={bytes:02x?}"),
+            },
+        };
+    } else if name_len == 0 {
+        name_note = "empty_len".into();
+    } else if capacity < name_len {
+        name_note = "cap_lt_len".into();
+    } else if capacity > 1 << 20 {
+        name_note = "cap_huge".into();
+    } else if !plausible_pointer(name_ptr) {
+        name_note = "bad_ptr".into();
+    } else if name_len > 128 {
+        name_note = "len_huge".into();
+    }
+    Some(format!(
+        "selected={selected}/{count} identity={identity:#x} health={health}/{max_health} name_cap={capacity} name_ptr={name_ptr:#x} name_len={name_len} name={name_note} stats={stats:?}"
+    ))
+}
+
+fn combat_stats_plausible(raw: &[u8], stats: usize) -> bool {
+    // Only the known combat slots inside the analysed block must look like small
+    // scalars. Padding / unused words in the 64-byte block may hold large junk.
+    const BLOCK_SCALARS: &[usize] = &[8, 16, 20, 24, 28, 32, 44, 48, 52, 56, 60];
+    if BLOCK_SCALARS
+        .iter()
+        .any(|&relative| scalar(raw, stats + relative, 4).is_none_or(|n| n > 1_000_000))
+    {
+        return false;
+    }
+    // Reject empty / zeroed player slots that survive the range check.
+    BLOCK_SCALARS
+        .iter()
+        .any(|&relative| scalar(raw, stats + relative, 4).is_some_and(|n| n > 0))
+}
+
+fn health_at(raw: &[u8], current: usize, maximum: usize) -> Option<[usize; 2]> {
+    let current_health = machine_word(raw, current)?;
+    let max_health = machine_word(raw, maximum)?;
+    ((1..=1_000_000_000).contains(&max_health) && current_health <= max_health)
+        .then_some([current_health, max_health])
+}
+
+fn discover_health(raw: &[u8]) -> Option<[usize; 2]> {
+    let mut best: Option<[usize; 2]> = None;
+    let mut consider = |health: [usize; 2]| {
+        let replace = match best {
+            None => true,
+            // Prefer real hit-point ranges over tiny sentinel-looking pairs.
+            Some(current) => health[1] > current[1],
+        };
+        if replace {
+            best = Some(health);
+        }
+    };
+    for (current, maximum) in [
+        (HEALTH_OFFSET_V085, MAX_HEALTH_OFFSET_V085),
+        (HEALTH_OFFSET, MAX_HEALTH_OFFSET),
+    ] {
+        if let Some(health) = health_at(raw, current, maximum) {
+            consider(health);
+        }
+    }
+    for offset in (0x80..0x180).step_by(8) {
+        if matches!(offset, HEALTH_OFFSET | HEALTH_OFFSET_V085) {
+            continue;
+        }
+        if let Some(health) = health_at(raw, offset, offset + 8) {
+            consider(health);
+        }
+    }
+    best.filter(|health| health[1] >= 10 || health[0] > 0)
+        .or(best)
+}
+
+fn discover_identity(raw: &[u8]) -> Option<(usize, usize)> {
+    for offset in [IDENTITY_OFFSET_V085, IDENTITY_OFFSET, 0xE0, 0xE8, 0x100, 0x110, 0x118] {
+        if let Some(identity) = machine_word(raw, offset).filter(|value| *value != 0) {
+            return Some((offset, identity));
+        }
+    }
+    None
+}
+
 fn snapshot(
     reader: &Reader,
     plan: &Plan,
     game: usize,
     header: &[u8],
-) -> Option<(usize, Character)> {
+) -> Result<(usize, Character), RejectReason> {
     let [index_offset, _, vector_pointer, stride] = plan.array;
-    let cap = machine_word(header, 0)?;
-    let pointer = machine_word(header, 8)?;
-    let count = machine_word(header, 16)?;
+    let Some(cap) = machine_word(header, 0) else {
+        return Err(RejectReason::BadHeader);
+    };
+    let Some(pointer) = machine_word(header, 8) else {
+        return Err(RejectReason::BadHeader);
+    };
+    let Some(count) = machine_word(header, 16) else {
+        return Err(RejectReason::BadHeader);
+    };
     if !(1..=4).contains(&count) || !(count..=64).contains(&cap) || !plausible_pointer(pointer) {
-        return None;
+        return Err(RejectReason::BadHeader);
     }
     let mut index = [0; 8];
-    reader
-        .read(game.checked_add(index_offset)?, &mut index)
-        .ok()?;
+    if reader
+        .read(game.checked_add(index_offset).ok_or(RejectReason::BadSelected)?, &mut index)
+        .is_err()
+    {
+        return Err(RejectReason::BadSelected);
+    }
     let selected = usize::from_le_bytes(index);
     if selected >= count {
-        return None;
+        return Err(RejectReason::BadSelected);
     }
-    let hero = pointer.checked_add(selected * stride)?;
+    let Some(hero) = pointer.checked_add(selected * stride) else {
+        return Err(RejectReason::BadHeroRead);
+    };
     let mut raw = vec![0; stride];
-    reader.read(hero, &mut raw).ok()?;
-    let identity = machine_word(&raw, 0xF0)?;
-    if identity == 0
-        || (0..16).any(|i| scalar(&raw, plan.stats + 4 * i, 4).is_none_or(|n| n > 1_000_000))
-    {
-        return None;
+    if reader.read(hero, &mut raw).is_err() {
+        return Err(RejectReason::BadHeroRead);
     }
-    let health_candidate = [machine_word(&raw, 0xF8)?, machine_word(&raw, 0x100)?];
-    if !(1..=1_000_000_000).contains(&health_candidate[1])
-        || health_candidate[0] > health_candidate[1]
-    {
-        return None;
+    // Prefer code-derived stats/name before hard-coded identity/health offsets so a
+    // layout shift in the player prefix does not hide a real live character.
+    if !combat_stats_plausible(&raw, plan.stats) {
+        return Err(RejectReason::BadStatsRange);
     }
-    let capacity = machine_word(&raw, plan.name)?;
-    let name_address = machine_word(&raw, plan.name + 8)?;
-    let length = machine_word(&raw, plan.name + 16)?;
-    if !(1..=capacity).contains(&length)
-        || capacity > 128
-        || !(0x10000..0x7fff_ffff_f000).contains(&name_address)
+    let Some(capacity) = machine_word(&raw, plan.name) else {
+        return Err(RejectReason::BadName);
+    };
+    let Some(name_address) = machine_word(&raw, plan.name + 8) else {
+        return Err(RejectReason::BadName);
+    };
+    let Some(length) = machine_word(&raw, plan.name + 16) else {
+        return Err(RejectReason::BadName);
+    };
+    // Capacity is an allocation size and is often larger than the visible name.
+    // Keep the readable length bounded; only reject absurd capacities.
+    if length == 0
+        || length > 128
+        || capacity < length
+        || capacity > 1 << 20
+        || !plausible_pointer(name_address)
     {
-        return None;
+        return Err(RejectReason::BadName);
     }
     let mut name = vec![0; length];
-    reader.read(name_address, &mut name).ok()?;
-    let name = String::from_utf8(name).ok()?;
-    if name.trim().is_empty() || name.chars().any(char::is_control) {
-        return None;
+    if reader.read(name_address, &mut name).is_err() {
+        return Err(RejectReason::BadName);
     }
+    let Ok(name) = String::from_utf8(name) else {
+        return Err(RejectReason::BadName);
+    };
+    let name = name.trim();
+    // Allow common name punctuation; reject only NUL-like / ASCII controls.
+    if name.is_empty() || name.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err(RejectReason::BadName);
+    }
+    let name = name.to_owned();
+    let Some((identity_offset, identity)) = discover_identity(&raw) else {
+        return Err(RejectReason::BadIdentity);
+    };
+    let Some(health_candidate) = discover_health(&raw) else {
+        return Err(RejectReason::BadHealth);
+    };
     let mut observed_header = [0; 24];
     let mut observed_index = [0; 8];
     let mut observed_name = [0; 24];
-    reader
-        .read(game.checked_add(vector_pointer - 8)?, &mut observed_header)
-        .ok()?;
-    reader
-        .read(game.checked_add(index_offset)?, &mut observed_index)
-        .ok()?;
-    reader
-        .read(hero.checked_add(plan.name)?, &mut observed_name)
-        .ok()?;
-    (observed_header == header
-        && observed_index == index
-        && observed_name == raw[plan.name..plan.name + 24])
-        .then_some((
-            hero,
-            Character {
-                name,
-                count,
-                index: selected,
-                health_candidate,
-                game,
-                identity,
-            },
-        ))
+    if reader
+        .read(
+            game.checked_add(vector_pointer - 8)
+                .ok_or(RejectReason::HeaderDrift)?,
+            &mut observed_header,
+        )
+        .is_err()
+        || reader
+            .read(
+                game.checked_add(index_offset)
+                    .ok_or(RejectReason::HeaderDrift)?,
+                &mut observed_index,
+            )
+            .is_err()
+        || reader
+            .read(
+                hero.checked_add(plan.name)
+                    .ok_or(RejectReason::HeaderDrift)?,
+                &mut observed_name,
+            )
+            .is_err()
+    {
+        return Err(RejectReason::HeaderDrift);
+    }
+    if observed_header != header
+        || observed_index != index
+        || observed_name != raw[plan.name..plan.name + 24]
+    {
+        return Err(RejectReason::HeaderDrift);
+    }
+    Ok((
+        hero,
+        Character {
+            name,
+            count,
+            index: selected,
+            health_candidate,
+            game,
+            identity,
+            identity_offset,
+        },
+    ))
+}
+
+fn header_prefilter(header: &[u8]) -> bool {
+    header.len() >= 24
+        && (1..=64).contains(&header[0])
+        && header[1..8] == [0; 7]
+        && (1..=4).contains(&header[16])
+        && header[17..24] == [0; 7]
+}
+
+fn try_candidate(
+    reader: &Reader,
+    plan: &Plan,
+    session: &Session,
+    game: usize,
+    header: &[u8],
+    seen: &mut BTreeSet<usize>,
+    found: &mut BTreeMap<usize, Character>,
+    rejects: &mut RejectCounts,
+) -> io::Result<()> {
+    if !seen.insert(game) {
+        return Ok(());
+    }
+    match snapshot(reader, plan, game, header) {
+        Ok((address, character)) => {
+            event(
+                "hunt.character_candidate",
+                format_args!(
+                    "game_pid={} slot={} participants={} name={:?} game={game:#x} hero={address:#x} identity={:#x}@{:#x} health={}/{}",
+                    session.pid,
+                    character.index + 1,
+                    character.count,
+                    character.name,
+                    character.identity,
+                    character.identity_offset,
+                    character.health_candidate[0],
+                    character.health_candidate[1]
+                ),
+            );
+            if let Some((existing_hero, existing)) = found.iter().next() {
+                let same = existing.name == character.name
+                    && existing.identity == character.identity
+                    && existing.index == character.index;
+                if same {
+                    // Pointer chase and inline stack hits can surface the same live Game.
+                    return Ok(());
+                }
+                return Err(io::Error::other(format!(
+                    "Multiple live character allocations matched ({:?} @ {existing_hero:#x}, {:?} @ {address:#x}).",
+                    existing.name, character.name
+                )));
+            }
+            found.insert(address, character);
+        }
+        Err(reason) => {
+            let log_detail = match reason {
+                RejectReason::BadName if rejects.bad_name < 4 => true,
+                RejectReason::BadHealth if rejects.bad_health < 4 => true,
+                RejectReason::BadStatsRange if rejects.bad_stats_range < 4 => true,
+                RejectReason::BadIdentity if rejects.bad_identity < 2 => true,
+                _ => false,
+            };
+            if log_detail
+                && let Some(detail) = snapshot_reject_detail(reader, plan, game, header)
+            {
+                event(
+                    "hunt.snapshot_reject",
+                    format_args!("game_pid={} reason={reason:?} {detail}", session.pid),
+                );
+            }
+            rejects.record(reason);
+        }
+    }
+    Ok(())
 }
 
 pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
@@ -296,6 +603,7 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
     );
     let mut seen = BTreeSet::new();
     let mut found = BTreeMap::new();
+    let mut rejects = RejectCounts::default();
     let mut bytes_examined = 0;
     let mut next_report = Instant::now() + Duration::from_secs(1);
     for (stack_index, stack) in stacks.into_iter().enumerate() {
@@ -334,38 +642,47 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
             }
             let vector = plan.array[2] - 8;
             for offset in (0..raw.len().saturating_sub(23)).step_by(8) {
-                if !(1..=64).contains(&raw[offset])
-                    || raw[offset + 1..offset + 8] != [0; 7]
-                    || !(1..=4).contains(&raw[offset + 16])
-                    || raw[offset + 17..offset + 24] != [0; 7]
-                {
-                    continue;
-                }
-                let Some(game) = (start + offset).checked_sub(vector) else {
-                    continue;
-                };
-                if game >= stack.start
-                    && game + plan.array[0] + 8 <= stack.end
-                    && seen.insert(game)
-                    && let Some((address, character)) =
-                        snapshot(&reader, &plan, game, &raw[offset..offset + 24])
-                {
-                    event(
-                        "hunt.character_candidate",
-                        format_args!(
-                            "game_pid={} slot={} participants={}",
-                            session.pid,
-                            character.index + 1,
-                            character.count
-                        ),
-                    );
-                    found.insert(address, character);
-                    if found.len() > 1 {
-                        return Err(io::Error::other(
-                            "Multiple live character allocations matched.",
-                        ));
+                if header_prefilter(&raw[offset..offset + 24]) {
+                    let Some(game) = (start + offset).checked_sub(vector) else {
+                        continue;
+                    };
+                    if game >= stack.start && game + plan.array[0] + 8 <= stack.end {
+                        try_candidate(
+                            &reader,
+                            &plan,
+                            session,
+                            game,
+                            &raw[offset..offset + 24],
+                            &mut seen,
+                            &mut found,
+                            &mut rejects,
+                        )?;
                     }
                 }
+                // 0.8.x may keep Game on the heap with only a pointer on the stack.
+                let Some(game) = machine_word(&raw, offset) else {
+                    continue;
+                };
+                if !plausible_pointer(game) || seen.contains(&game) {
+                    continue;
+                }
+                let mut header = [0u8; 24];
+                let Some(header_address) = game.checked_add(vector) else {
+                    continue;
+                };
+                if reader.read(header_address, &mut header).is_err() || !header_prefilter(&header) {
+                    continue;
+                }
+                try_candidate(
+                    &reader,
+                    &plan,
+                    session,
+                    game,
+                    &header,
+                    &mut seen,
+                    &mut found,
+                    &mut rejects,
+                )?;
             }
         }
     }
@@ -373,11 +690,19 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
     event(
         "hunt.scan_complete",
         format_args!(
-            "game_pid={} stacks={total} bytes_examined={} candidate_headers={} matched_allocations={}",
+            "game_pid={} stacks={total} bytes_examined={} candidate_headers={} matched_allocations={} bad_header={} bad_selected={} bad_hero_read={} bad_identity={} bad_stats_range={} bad_health={} bad_name={} header_drift={}",
             session.pid,
             bytes_examined,
             seen.len(),
-            found.len()
+            found.len(),
+            rejects.bad_header,
+            rejects.bad_selected,
+            rejects.bad_hero_read,
+            rejects.bad_identity,
+            rejects.bad_stats_range,
+            rejects.bad_health,
+            rejects.bad_name,
+            rejects.header_drift
         ),
     );
     let found = found.into_iter().next();
@@ -407,6 +732,7 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
             hero: *address,
             game: character.game,
             identity: character.identity,
+            identity_offset: character.identity_offset,
             count: character.count,
             index: character.index,
             name: character.name.clone(),
@@ -454,6 +780,7 @@ pub struct VerifiedStats {
     hero: usize,
     game: usize,
     identity: usize,
+    identity_offset: usize,
     count: usize,
     index: usize,
     name: String,
@@ -508,7 +835,7 @@ impl VerifiedStats {
         let mut header = [0; 24];
         reader.read(self.game + self.plan.array[2] - 8, &mut header)?;
         let current = snapshot(reader, &self.plan, self.game, &header);
-        if !current.is_some_and(|(address, character)| {
+        if !current.is_ok_and(|(address, character)| {
             address == self.hero
                 && character.identity == self.identity
                 && character.name == self.name
@@ -533,7 +860,7 @@ impl VerifiedStats {
         let mut identity = [0; 8];
         let mut index = [0; 8];
         reader.read(self.game + self.plan.array[2] - 8, &mut current_header)?;
-        reader.read(self.hero + 0xf0, &mut identity)?;
+        reader.read(self.hero + self.identity_offset, &mut identity)?;
         reader.read(self.game + self.plan.array[0], &mut index)?;
         if current_header != header
             || usize::from_le_bytes(identity) != self.identity
@@ -703,5 +1030,35 @@ mod tests {
         plan.array = [4928, 3576, 3568, 7648];
         plan.stats = 7368;
         assert_eq!(stat_profile(&plan), Some(stat_fields::Profile::Current));
+        plan.array = [5672, 4144, 4136, 9376];
+        plan.name = 6528;
+        plan.stats = 7408;
+        assert_eq!(
+            stat_profile(&plan),
+            Some(stat_fields::Profile::Block { stats: 7408 })
+        );
+    }
+
+    #[test]
+    fn discovers_0_8_5_identity_and_health_slots() {
+        let mut raw = vec![0u8; 0x200];
+        raw[IDENTITY_OFFSET_V085..IDENTITY_OFFSET_V085 + 8]
+            .copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        raw[HEALTH_OFFSET_V085..HEALTH_OFFSET_V085 + 8].copy_from_slice(&750u64.to_le_bytes());
+        raw[MAX_HEALTH_OFFSET_V085..MAX_HEALTH_OFFSET_V085 + 8]
+            .copy_from_slice(&1000u64.to_le_bytes());
+        assert_eq!(
+            discover_identity(&raw),
+            Some((IDENTITY_OFFSET_V085, 0x1234_5678_9abc_def0))
+        );
+        assert_eq!(discover_health(&raw), Some([750, 1000]));
+    }
+
+    #[test]
+    fn rejects_all_zero_combat_blocks() {
+        let mut raw = vec![0u8; 7500];
+        assert!(!combat_stats_plausible(&raw, 7408));
+        raw[7408 + 8..7408 + 12].copy_from_slice(&25u32.to_le_bytes());
+        assert!(combat_stats_plausible(&raw, 7408));
     }
 }

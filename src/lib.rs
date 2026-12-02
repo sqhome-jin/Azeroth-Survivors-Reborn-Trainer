@@ -2,8 +2,8 @@
 mod backend;
 mod diagnostic_log;
 mod ffi;
-mod hunt;
-mod process;
+pub mod hunt;
+pub mod process;
 mod settings;
 mod stat_fields;
 mod stats_ui;
@@ -11,4 +11,5 @@ mod update;
 
 pub use backend::Backend;
 pub use ffi::*;
+pub use hunt::{PlanSummary, analyze_image};
 pub use update::{check as check_update, version as parse_version};

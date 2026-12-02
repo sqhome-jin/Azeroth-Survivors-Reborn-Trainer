@@ -18,8 +18,12 @@ use mach2::{
     mach_port::mach_port_deallocate,
     message::mach_msg_type_number_t,
     port::{MACH_PORT_NULL, mach_port_t},
+    structs::arm_thread_state64_t,
+    task::task_threads,
+    thread_act::thread_get_state,
+    thread_status::ARM_THREAD_STATE64,
     traps::{mach_task_self, task_for_pid},
-    vm::{mach_vm_read_overwrite, mach_vm_region_recurse, mach_vm_write},
+    vm::{mach_vm_deallocate, mach_vm_read_overwrite, mach_vm_region_recurse, mach_vm_write},
     vm_prot::{VM_PROT_EXECUTE, VM_PROT_READ},
     vm_region::vm_region_submap_info_64,
     vm_statistics::VM_MEMORY_STACK,
@@ -367,17 +371,76 @@ impl Reader {
         if identity(session.pid)? != *session {
             return Err(io::Error::other("Reborn process identity changed."));
         }
-        Ok(self
+        let regions: Vec<_> = self
             .0
             .regions()
-            .filter(|region| {
-                region.tag == VM_MEMORY_STACK
-                    && region.readable()
-                    && region.range.len() <= 16 * 1024 * 1024
-            })
-            .map(|region| region.range)
-            .collect())
+            .filter(|region| region.readable() && region.range.len() <= 16 * 1024 * 1024)
+            .collect();
+        let mut stacks: Vec<Range<usize>> = regions
+            .iter()
+            .filter(|region| region.tag == VM_MEMORY_STACK)
+            .map(|region| region.range.clone())
+            .collect();
+        // Some game threads keep the live Game object on stacks that are not
+        // tagged VM_MEMORY_STACK. Include every readable region that currently
+        // holds a thread SP so those still get scanned.
+        for sp in thread_stack_pointers(self.0.port)? {
+            if let Some(region) = regions.iter().find(|region| region.range.contains(&sp))
+                && !stacks.iter().any(|range| range.start == region.range.start)
+            {
+                stacks.push(region.range.clone());
+            }
+        }
+        Ok(stacks)
     }
+}
+
+fn thread_stack_pointers(task: mach_port_t) -> io::Result<Vec<usize>> {
+    let mut threads = std::ptr::null_mut();
+    let mut count: mach_msg_type_number_t = 0;
+    let code = unsafe { task_threads(task, &mut threads, &mut count) };
+    if code != KERN_SUCCESS {
+        return Err(mach_error(code, "Listing game threads failed"));
+    }
+    struct ThreadList {
+        threads: *mut mach_port_t,
+        count: mach_msg_type_number_t,
+    }
+    impl Drop for ThreadList {
+        fn drop(&mut self) {
+            if self.threads.is_null() || self.count == 0 {
+                return;
+            }
+            for index in 0..self.count as usize {
+                let thread = unsafe { *self.threads.add(index) };
+                unsafe { mach_port_deallocate(mach_task_self(), thread) };
+            }
+            let bytes = self.count as mach_vm_size_t
+                * std::mem::size_of::<mach_port_t>() as mach_vm_size_t;
+            unsafe {
+                mach_vm_deallocate(mach_task_self(), self.threads as mach_vm_address_t, bytes);
+            }
+        }
+    }
+    let list = ThreadList { threads, count };
+    let mut pointers = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let thread = unsafe { *list.threads.add(index) };
+        let mut state = arm_thread_state64_t::new();
+        let mut state_count = arm_thread_state64_t::count();
+        let code = unsafe {
+            thread_get_state(
+                thread,
+                ARM_THREAD_STATE64,
+                (&mut state as *mut arm_thread_state64_t).cast(),
+                &mut state_count,
+            )
+        };
+        if code == KERN_SUCCESS && state.__sp != 0 {
+            pointers.push(state.__sp as usize);
+        }
+    }
+    Ok(pointers)
 }
 
 /// Serializes stat writes per game session with an advisory file lock.

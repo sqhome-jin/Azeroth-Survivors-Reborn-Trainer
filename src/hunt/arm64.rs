@@ -587,4 +587,60 @@ mod tests {
         assert!(text_section(&blob[..0x100]).is_none());
         assert!(text_section(b"MZ").is_none());
     }
+
+    fn ldr_x(rt: u8, rn: u8, offset: usize) -> u32 {
+        0xf9400000 | ((offset as u32 / 8) << 10) | ((rn as u32) << 5) | rt as u32
+    }
+
+    fn ldr_w(rt: u8, rn: u8, offset: usize) -> u32 {
+        0xb9400000 | ((offset as u32 / 4) << 10) | ((rn as u32) << 5) | rt as u32
+    }
+
+    #[test]
+    fn analyzes_0_8_5_player_layout_from_arm64_instruction_sequences() {
+        // Synthetic 0.8.5 layout: array=[5672,4144,4136,9376], name=6528, stats=7408.
+        let game = 19u8;
+        let hero = 21u8;
+        let crit = [
+            ldr_x(0, game, 5672),
+            ldr_x(1, game, 4144),
+            0xeb01001f, // cmp x0, x1
+            0x54001c82, // b.hs
+            ldr_x(8, game, 4136),
+            0x52849409, // movz w9, #9376
+            0x9b092015, // madd x21, x0, x9, x8
+            ldr_w(8, hero, 7408 + 16),
+            0x11002108, // add w8, w8, #8
+        ];
+        let name = [
+            ldr_x(0, game, 5672),
+            ldr_x(1, game, 4144),
+            0xeb01001f,
+            0x54001e82,
+            ldr_x(8, game, 4136),
+            0x52849409,
+            0x9b092008, // madd x8, x0, x9, x8 → hero in x8
+            ldr_x(9, 8, 6528),
+            0xb100053f, // cmn x9, #1
+            0x54000240, // b.eq
+            ldr_x(22, 8, 6528 + 16),
+            0xb40004d6, // cbz x22
+            ldr_x(23, 8, 6528 + 8),
+            0xaa1603e0, // mov x0, x22
+            0x52800021, // mov w1, #1
+            0x94000000, // bl
+        ];
+        let mut blob = image();
+        for (bytes, word) in blob[0x200..]
+            .chunks_exact_mut(4)
+            .zip(crit.into_iter().chain(name))
+        {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let stop = AtomicBool::new(false);
+        let plan = super::super::analyze(&blob, &stop).unwrap();
+        assert_eq!(plan.array, [5672, 4144, 4136, 9376]);
+        assert_eq!(plan.name, 6528);
+        assert_eq!(plan.stats, 7408);
+    }
 }
