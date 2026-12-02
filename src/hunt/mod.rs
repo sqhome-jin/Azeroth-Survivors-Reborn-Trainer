@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     diagnostic_log::event,
+    integrity,
     process::{Reader, Session, StatWriter},
     stat_fields::{self, FIELDS},
 };
@@ -225,7 +226,9 @@ fn snapshot_reject_detail(
     let pointer = machine_word(header, 8)?;
     let count = machine_word(header, 16)?;
     let mut index = [0; 8];
-    reader.read(game.checked_add(index_offset)?, &mut index).ok()?;
+    reader
+        .read(game.checked_add(index_offset)?, &mut index)
+        .ok()?;
     let selected = usize::from_le_bytes(index);
     let hero = pointer.checked_add(selected.checked_mul(stride)?)?;
     let mut raw = vec![0; stride.min(plan.stats + 64).max(plan.name + 24)];
@@ -322,7 +325,15 @@ fn discover_health(raw: &[u8]) -> Option<[usize; 2]> {
 }
 
 fn discover_identity(raw: &[u8]) -> Option<(usize, usize)> {
-    for offset in [IDENTITY_OFFSET_V085, IDENTITY_OFFSET, 0xE0, 0xE8, 0x100, 0x110, 0x118] {
+    for offset in [
+        IDENTITY_OFFSET_V085,
+        IDENTITY_OFFSET,
+        0xE0,
+        0xE8,
+        0x100,
+        0x110,
+        0x118,
+    ] {
         if let Some(identity) = machine_word(raw, offset).filter(|value| *value != 0) {
             return Some((offset, identity));
         }
@@ -351,7 +362,11 @@ fn snapshot(
     }
     let mut index = [0; 8];
     if reader
-        .read(game.checked_add(index_offset).ok_or(RejectReason::BadSelected)?, &mut index)
+        .read(
+            game.checked_add(index_offset)
+                .ok_or(RejectReason::BadSelected)?,
+            &mut index,
+        )
         .is_err()
     {
         return Err(RejectReason::BadSelected);
@@ -465,6 +480,7 @@ fn header_prefilter(header: &[u8]) -> bool {
         && header[17..24] == [0; 7]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_candidate(
     reader: &Reader,
     plan: &Plan,
@@ -517,9 +533,7 @@ fn try_candidate(
                 RejectReason::BadIdentity if rejects.bad_identity < 2 => true,
                 _ => false,
             };
-            if log_detail
-                && let Some(detail) = snapshot_reject_detail(reader, plan, game, header)
-            {
+            if log_detail && let Some(detail) = snapshot_reject_detail(reader, plan, game, header) {
                 event(
                     "hunt.snapshot_reject",
                     format_args!("game_pid={} reason={reason:?} {detail}", session.pid),
@@ -797,6 +811,7 @@ pub struct ApplyOutcome {
     pub values: Values,
     pub applied: BTreeSet<&'static str>,
     pub skipped: BTreeMap<&'static str, String>,
+    pub integrity: Option<integrity::Observation>,
 }
 
 fn stat_profile(plan: &Plan) -> Option<stat_fields::Profile> {
@@ -900,6 +915,7 @@ pub fn apply_stats(
         values: Values::new(),
         applied: BTreeSet::new(),
         skipped: BTreeMap::new(),
+        integrity: None,
     };
     for field in &FIELDS {
         if targets.contains_key(field.key) && groups.map_field(profile, *field).is_none() {
@@ -909,6 +925,9 @@ pub fn apply_stats(
         }
     }
     let mut writer = None;
+    let integrity_before = (proof.plan.build == integrity::BUILD_085)
+        .then(|| integrity::read_for_build(&reader, base, &proof.plan.build))
+        .transpose()?;
     for field in groups.fields(profile) {
         let target = targets.get(field.key).copied();
         let position = field
@@ -988,6 +1007,15 @@ pub fn apply_stats(
         }
         outcome.values.insert(field.key, field.display(after));
         outcome.applied.insert(field.key);
+    }
+    if let Some(before) = integrity_before.filter(|_| !outcome.applied.is_empty()) {
+        outcome.integrity = Some(integrity::observe(
+            &proof.session,
+            base,
+            &proof.plan.build,
+            before,
+            cancel,
+        )?);
     }
     Ok(outcome)
 }

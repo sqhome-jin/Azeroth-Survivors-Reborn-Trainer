@@ -3,6 +3,7 @@ mod backend;
 mod diagnostic_log;
 mod ffi;
 pub mod hunt;
+mod integrity;
 pub mod process;
 mod settings;
 mod stat_fields;

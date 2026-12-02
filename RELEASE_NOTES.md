@@ -1,3 +1,9 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.1.8
+
+- Add read-only game 0.8.5 integrity-latch diagnostics around each Apply.
+- Report newly observed tamper fields and whether the game's reward-blocking mask was set.
+- Do not clear the game's sticky latch or patch the game binary.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.1.7
 
 - Restore Find on game 0.8.5 by chasing Game pointers from thread stacks, updating player identity/health probes, and keeping the analysed name/stats layout.

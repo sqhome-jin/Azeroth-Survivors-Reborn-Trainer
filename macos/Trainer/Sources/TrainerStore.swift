@@ -23,6 +23,7 @@ final class TrainerStore: ObservableObject {
     @Published var updateStatus: UpdateStatusDTO?
     @Published var diagnostics: DiagnosticsPaths?
     @Published var logTail = ""
+    @Published var integrityObservation: IntegrityObservationDTO?
     @Published var confirmStop = false
     @Published var errorMessage: String?
 
@@ -283,11 +284,19 @@ final class TrainerStore: ObservableObject {
         mapped=\(mappedStats.sorted().joined(separator: ","))
         values=\(values)
         targets=\(settings.targets)
+        integrity=\(integritySummary)
         log:
         \(logTail)
         """
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    var integritySummary: String {
+        guard let observation = integrityObservation else { return "none" }
+        let fields = observation.newFields.joined(separator: ",")
+        let reward = observation.newRewardBlockingFields.joined(separator: ",")
+        return "new=\(fields.isEmpty ? "none" : fields), rewardBlocking=\(reward.isEmpty ? "none" : reward)"
     }
 
     func openLogFolder() {
@@ -323,6 +332,7 @@ final class TrainerStore: ObservableObject {
         if let proofId { bridge.releaseProof(proofId) }
         proofId = nil
         values = [:]
+        integrityObservation = nil
         mappedStats = []
         characterName = nil
         buildId = nil
@@ -375,7 +385,17 @@ final class TrainerStore: ObservableObject {
             case "apply":
                 if let outcome = try? decodePayload(ApplyOutcomeDTO.self, from: event.payload) {
                     values.merge(outcome.values) { _, new in new }
-                    statusMessage = t("Applied checked targets.", "已应用勾选目标。")
+                    integrityObservation = outcome.integrity
+                    if let observation = outcome.integrity,
+                       !observation.newRewardBlockingFields.isEmpty
+                    {
+                        statusMessage = t(
+                            "Applied, but the game marked this run as ineligible for rewards: \(observation.newRewardBlockingFields.joined(separator: ", ")).",
+                            "已应用，但游戏已将本局标记为不发放奖励：\(observation.newRewardBlockingFields.joined(separator: "、"))。"
+                        )
+                    } else {
+                        statusMessage = t("Applied checked targets.", "已应用勾选目标。")
+                    }
                 }
             case "launch", "stop":
                 refreshDiscovery()

@@ -417,6 +417,7 @@ impl Backend {
                     "values": outcome.values,
                     "applied": outcome.applied.into_iter().collect::<Vec<_>>(),
                     "skipped": outcome.skipped,
+                    "integrity": outcome.integrity,
                 })
             });
             let mut guard = inner.lock().expect("backend lock");

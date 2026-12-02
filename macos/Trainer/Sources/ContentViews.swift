@@ -271,6 +271,37 @@ struct DiagnosticsView: View {
                 }
                 .frame(minHeight: 280)
             }
+            Section(store.t("Integrity observation", "完整性观测")) {
+                if let observation = store.integrityObservation {
+                    LabeledContent(
+                        store.t("New fields", "新增字段"),
+                        value: observation.newFields.isEmpty
+                            ? store.t("None", "无")
+                            : observation.newFields.joined(separator: ", ")
+                    )
+                    LabeledContent(
+                        store.t("Reward blocking", "奖励阻断"),
+                        value: observation.newRewardBlockingFields.isEmpty
+                            ? store.t("No", "否")
+                            : observation.newRewardBlockingFields.joined(separator: ", ")
+                    )
+                    LabeledContent(
+                        store.t("Raw mask", "原始掩码"),
+                        value: String(format: "0x%04x", observation.after.rawMask)
+                    )
+                    Text(store.t(
+                        "This is read-only evidence. Restart the game to clear its sticky latch.",
+                        "这是只读证据。游戏的 sticky 状态只能通过重启游戏清除。"
+                    ))
+                    .foregroundStyle(.secondary)
+                } else {
+                    Text(store.t(
+                        "Apply one enabled stat at a time to measure the game's integrity response.",
+                        "每次只应用一个已勾选属性，以测量游戏的完整性响应。"
+                    ))
+                    .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
         .padding()

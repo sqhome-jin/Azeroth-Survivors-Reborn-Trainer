@@ -56,6 +56,23 @@ struct ApplyOutcomeDTO: Codable {
     var values: [String: UInt64]
     var applied: [String]
     var skipped: [String: String]
+    var integrity: IntegrityObservationDTO?
+}
+
+struct IntegrityStateDTO: Codable {
+    var build: String
+    var rawMask: UInt32
+    var activeFields: [String]
+    var rewardBlockingFields: [String]
+    var rewardBlocked: Bool
+}
+
+struct IntegrityObservationDTO: Codable {
+    var before: IntegrityStateDTO
+    var after: IntegrityStateDTO
+    var newFields: [String]
+    var newRewardBlockingFields: [String]
+    var elapsedMs: UInt64
 }
 
 struct UpdateStatusDTO: Codable {

@@ -415,8 +415,8 @@ fn thread_stack_pointers(task: mach_port_t) -> io::Result<Vec<usize>> {
                 let thread = unsafe { *self.threads.add(index) };
                 unsafe { mach_port_deallocate(mach_task_self(), thread) };
             }
-            let bytes = self.count as mach_vm_size_t
-                * std::mem::size_of::<mach_port_t>() as mach_vm_size_t;
+            let bytes =
+                self.count as mach_vm_size_t * std::mem::size_of::<mach_port_t>() as mach_vm_size_t;
             unsafe {
                 mach_vm_deallocate(mach_task_self(), self.threads as mach_vm_address_t, bytes);
             }
