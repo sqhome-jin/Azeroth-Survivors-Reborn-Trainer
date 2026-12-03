@@ -14,21 +14,41 @@ use std::{
 };
 
 use mach2::{
+    exception_types::{
+        EXC_MASK_ARITHMETIC, EXC_MASK_BAD_ACCESS, EXC_MASK_BAD_INSTRUCTION, EXC_MASK_BREAKPOINT,
+        EXC_MASK_CRASH, EXCEPTION_DEFAULT, MACH_EXCEPTION_CODES,
+    },
     kern_return::{KERN_FAILURE, KERN_PROTECTION_FAILURE, KERN_SUCCESS, kern_return_t},
-    mach_port::mach_port_deallocate,
-    message::mach_msg_type_number_t,
-    port::{MACH_PORT_NULL, mach_port_t},
+    mach_port::{
+        mach_port_allocate, mach_port_deallocate, mach_port_destroy, mach_port_insert_right,
+    },
+    message::{
+        MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, MACH_RCV_TIMED_OUT, MACH_RCV_TIMEOUT, mach_msg,
+        mach_msg_destroy, mach_msg_header_t, mach_msg_type_number_t,
+    },
+    port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t},
     structs::arm_thread_state64_t,
     task::task_threads,
-    thread_act::thread_get_state,
+    thread_act::{
+        thread_get_state, thread_resume, thread_set_exception_ports, thread_set_state,
+        thread_suspend,
+    },
     thread_status::ARM_THREAD_STATE64,
     traps::{mach_task_self, task_for_pid},
-    vm::{mach_vm_deallocate, mach_vm_read_overwrite, mach_vm_region_recurse, mach_vm_write},
+    vm::{
+        mach_vm_allocate, mach_vm_deallocate, mach_vm_read_overwrite, mach_vm_region_recurse,
+        mach_vm_write,
+    },
     vm_prot::{VM_PROT_EXECUTE, VM_PROT_READ},
     vm_region::vm_region_submap_info_64,
-    vm_statistics::VM_MEMORY_STACK,
+    vm_statistics::{VM_FLAGS_ANYWHERE, VM_MEMORY_STACK},
     vm_types::{mach_vm_address_t, mach_vm_size_t, natural_t},
 };
+
+unsafe extern "C" {
+    fn thread_create(parent_task: mach_port_t, child_act: *mut mach_port_t) -> kern_return_t;
+    fn thread_terminate(target_act: mach_port_t) -> kern_return_t;
+}
 
 use super::{GAME_EXE, Games, Session, same_path};
 
@@ -367,6 +387,20 @@ impl Reader {
         self.0.read(address, bytes)
     }
 
+    pub(crate) fn write_value(&self, address: usize, value: &[u8]) -> io::Result<()> {
+        self.0.write(address, value)
+    }
+
+    pub(crate) fn remote_call(
+        &self,
+        function: usize,
+        arg0: usize,
+        arg1: usize,
+        return_pc: usize,
+    ) -> io::Result<()> {
+        self.0.remote_call(function, arg0, arg1, return_pc)
+    }
+
     pub fn stacks(&self, session: &Session) -> io::Result<Vec<Range<usize>>> {
         if identity(session.pid)? != *session {
             return Err(io::Error::other("Reborn process identity changed."));
@@ -443,6 +477,295 @@ fn thread_stack_pointers(task: mach_port_t) -> io::Result<Vec<usize>> {
     Ok(pointers)
 }
 
+impl Task {
+    fn write(&self, address: usize, value: &[u8]) -> io::Result<()> {
+        let code = unsafe {
+            mach_vm_write(
+                self.port,
+                address as mach_vm_address_t,
+                value.as_ptr() as libc::uintptr_t,
+                value.len() as mach_msg_type_number_t,
+            )
+        };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Stat write failed"));
+        }
+        Ok(())
+    }
+
+    fn remote_call(
+        &self,
+        function: usize,
+        arg0: usize,
+        arg1: usize,
+        return_pc: usize,
+    ) -> io::Result<()> {
+        let stack = RemoteStack::allocate(self.port)?;
+        let mut thread = MACH_PORT_NULL;
+        let code = unsafe { thread_create(self.port, &mut thread) };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Creating the game call thread failed"));
+        }
+        let helper = HelperThread(thread);
+        let exceptions = ExceptionPort::open()?;
+        let mask = EXC_MASK_BAD_ACCESS
+            | EXC_MASK_BAD_INSTRUCTION
+            | EXC_MASK_ARITHMETIC
+            | EXC_MASK_BREAKPOINT
+            | EXC_MASK_CRASH;
+        let code = unsafe {
+            thread_set_exception_ports(
+                helper.0,
+                mask,
+                exceptions.0,
+                (EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES) as i32,
+                ARM_THREAD_STATE64,
+            )
+        };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Protecting the game call thread failed"));
+        }
+        let mut state = arm_thread_state64_t::new();
+        state.__x[0] = arg0 as u64;
+        state.__x[1] = arg1 as u64;
+        state.__sp = stack.top as u64;
+        state.__pc = function as u64;
+        state.__lr = return_pc as u64;
+        let code = unsafe {
+            thread_set_state(
+                helper.0,
+                ARM_THREAD_STATE64,
+                (&mut state as *mut arm_thread_state64_t).cast(),
+                arm_thread_state64_t::count(),
+            )
+        };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Preparing the game call failed"));
+        }
+        let code = unsafe { thread_resume(helper.0) };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Starting the game call failed"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if exceptions.pending()? {
+                let mut current = arm_thread_state64_t::new();
+                let mut count = arm_thread_state64_t::count();
+                let _ = unsafe {
+                    thread_get_state(
+                        helper.0,
+                        ARM_THREAD_STATE64,
+                        (&mut current as *mut arm_thread_state64_t).cast(),
+                        &mut count,
+                    )
+                };
+                crate::diagnostic_log::event(
+                    "apply.reseal_fault",
+                    format_args!("pc={:#x} lr={:#x}", current.__pc, current.__lr),
+                );
+                return Err(io::Error::other(
+                    "The game rejected the state update before it completed.",
+                ));
+            }
+            let mut current = arm_thread_state64_t::new();
+            let mut count = arm_thread_state64_t::count();
+            let code = unsafe {
+                thread_get_state(
+                    helper.0,
+                    ARM_THREAD_STATE64,
+                    (&mut current as *mut arm_thread_state64_t).cast(),
+                    &mut count,
+                )
+            };
+            if code == KERN_SUCCESS && current.__pc == return_pc as u64 {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The game state update did not finish.",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+struct RemoteStack {
+    task: mach_port_t,
+    address: mach_vm_address_t,
+    size: mach_vm_size_t,
+    top: usize,
+}
+
+impl RemoteStack {
+    fn allocate(task: mach_port_t) -> io::Result<Self> {
+        let size = 1024 * 1024;
+        let mut address = 0;
+        let code = unsafe { mach_vm_allocate(task, &mut address, size, VM_FLAGS_ANYWHERE) };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Allocating the game call stack failed"));
+        }
+        Ok(Self {
+            task,
+            address,
+            size,
+            top: (address as usize + size as usize - 256) & !15,
+        })
+    }
+}
+
+impl Drop for RemoteStack {
+    fn drop(&mut self) {
+        unsafe { mach_vm_deallocate(self.task, self.address, self.size) };
+    }
+}
+
+struct HelperThread(mach_port_t);
+
+impl Drop for HelperThread {
+    fn drop(&mut self) {
+        unsafe {
+            thread_terminate(self.0);
+            mach_port_deallocate(mach_task_self(), self.0);
+        }
+    }
+}
+
+struct ExceptionPort(mach_port_t);
+
+impl ExceptionPort {
+    fn open() -> io::Result<Self> {
+        let mut port = MACH_PORT_NULL;
+        let code =
+            unsafe { mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mut port) };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Creating the game call port failed"));
+        }
+        let code = unsafe {
+            mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND)
+        };
+        if code != KERN_SUCCESS {
+            unsafe { mach_port_destroy(mach_task_self(), port) };
+            return Err(mach_error(code, "Creating the game call port failed"));
+        }
+        Ok(Self(port))
+    }
+
+    fn pending(&self) -> io::Result<bool> {
+        let mut message = [0u8; 1024];
+        let result = unsafe {
+            mach_msg(
+                message.as_mut_ptr().cast::<mach_msg_header_t>(),
+                MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                0,
+                message.len() as u32,
+                self.0,
+                0,
+                MACH_PORT_NULL,
+            )
+        };
+        if result == MACH_RCV_TIMED_OUT {
+            Ok(false)
+        } else if result == KERN_SUCCESS {
+            unsafe { mach_msg_destroy(message.as_mut_ptr().cast()) };
+            Ok(true)
+        } else {
+            Err(mach_error(result, "Waiting for the game call failed"))
+        }
+    }
+}
+
+impl Drop for ExceptionPort {
+    fn drop(&mut self) {
+        unsafe { mach_port_destroy(mach_task_self(), self.0) };
+    }
+}
+
+/// Suspends every existing thread in one game task. Drop resumes those threads.
+pub struct FrozenThreads<'a> {
+    reader: &'a Reader,
+    threads: Vec<mach_port_t>,
+}
+
+impl<'a> FrozenThreads<'a> {
+    pub fn acquire(session: &Session, reader: &'a Reader) -> io::Result<Self> {
+        if identity(session.pid)? != *session {
+            return Err(io::Error::other("Reborn process identity changed."));
+        }
+        let mut threads = list_thread_ports(reader.0.port)?;
+        let mut suspended = Vec::with_capacity(threads.len());
+        while let Some(thread) = threads.pop() {
+            let code = unsafe { thread_suspend(thread) };
+            if code != KERN_SUCCESS {
+                for held in suspended.drain(..) {
+                    unsafe {
+                        thread_resume(held);
+                        mach_port_deallocate(mach_task_self(), held);
+                    }
+                }
+                unsafe { mach_port_deallocate(mach_task_self(), thread) };
+                for thread in threads {
+                    unsafe { mach_port_deallocate(mach_task_self(), thread) };
+                }
+                return Err(mach_error(code, "Suspending game threads failed"));
+            }
+            suspended.push(thread);
+        }
+        Ok(Self {
+            reader,
+            threads: suspended,
+        })
+    }
+
+    pub fn any_pc(&self, predicate: impl Fn(usize) -> bool) -> bool {
+        for &thread in &self.threads {
+            let mut state = arm_thread_state64_t::new();
+            let mut count = arm_thread_state64_t::count();
+            let code = unsafe {
+                thread_get_state(
+                    thread,
+                    ARM_THREAD_STATE64,
+                    (&mut state as *mut arm_thread_state64_t).cast(),
+                    &mut count,
+                )
+            };
+            if code == KERN_SUCCESS && predicate(state.__pc as usize) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for FrozenThreads<'_> {
+    fn drop(&mut self) {
+        let _ = self.reader;
+        for thread in self.threads.drain(..) {
+            unsafe {
+                thread_resume(thread);
+                mach_port_deallocate(mach_task_self(), thread);
+            }
+        }
+    }
+}
+
+fn list_thread_ports(task: mach_port_t) -> io::Result<Vec<mach_port_t>> {
+    let mut threads = std::ptr::null_mut();
+    let mut count: mach_msg_type_number_t = 0;
+    let code = unsafe { task_threads(task, &mut threads, &mut count) };
+    if code != KERN_SUCCESS {
+        return Err(mach_error(code, "Listing game threads failed"));
+    }
+    let mut ports = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        ports.push(unsafe { *threads.add(index) });
+    }
+    let bytes = count as mach_vm_size_t * std::mem::size_of::<mach_port_t>() as mach_vm_size_t;
+    unsafe { mach_vm_deallocate(mach_task_self(), threads as mach_vm_address_t, bytes) };
+    Ok(ports)
+}
+
 /// Serializes stat writes per game session with an advisory file lock.
 pub struct StatWriter {
     task: Task,
@@ -483,24 +806,23 @@ impl StatWriter {
 
     pub(crate) fn write_value(&self, address: usize, value: &[u8]) -> io::Result<()> {
         // The caller has revalidated this single mapped field and session.
-        let code = unsafe {
-            mach_vm_write(
-                self.task.port,
-                address as mach_vm_address_t,
-                value.as_ptr() as libc::uintptr_t,
-                value.len() as mach_msg_type_number_t,
-            )
-        };
-        if code != KERN_SUCCESS {
-            return Err(mach_error(code, "Stat write failed"));
-        }
-        Ok(())
+        self.task.write(address, value)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn trainer_remote_store() {
+        std::arch::naked_asm!("str x0, [x1]", "ret")
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn trainer_remote_halt() {
+        std::arch::naked_asm!("ret")
+    }
 
     #[test]
     fn writer_acquires_idle_lock_and_serializes_stat_writes() {
@@ -542,5 +864,21 @@ mod tests {
         let stacks = reader.stacks(&session).unwrap();
         let here = &local as *const u64 as usize;
         assert!(stacks.iter().any(|stack| stack.contains(&here)));
+    }
+
+    #[test]
+    fn remote_call_runs_without_suspending_the_caller() {
+        let session = identity(std::process::id()).unwrap();
+        let reader = Reader::open(&session).unwrap();
+        let mut slot = 0u64;
+        reader
+            .remote_call(
+                trainer_remote_store as *const () as usize,
+                0x51,
+                &mut slot as *mut u64 as usize,
+                trainer_remote_halt as *const () as usize,
+            )
+            .unwrap();
+        assert_eq!(slot, 0x51);
     }
 }

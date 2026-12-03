@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -11,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     diagnostic_log::event,
     integrity,
-    process::{Reader, Session, StatWriter},
+    process::{FrozenThreads, Reader, Session, StatWriter},
     stat_fields::{self, FIELDS},
 };
 
@@ -496,6 +497,21 @@ fn try_candidate(
     }
     match snapshot(reader, plan, game, header) {
         Ok((address, character)) => {
+            if plan.build == integrity::BUILD_085
+                && !integrity::verify_live_run_085(
+                    reader,
+                    game,
+                    address,
+                    character.count,
+                    character.index,
+                )
+            {
+                event(
+                    "hunt.guard_reject",
+                    format_args!("game_pid={} game={game:#x} hero={address:#x}", session.pid),
+                );
+                return Ok(());
+            }
             event(
                 "hunt.character_candidate",
                 format_args!(
@@ -856,7 +872,11 @@ impl VerifiedStats {
                 && character.name == self.name
                 && character.count == self.count
                 && character.index == self.index
-        }) {
+        }) || (self.plan.build == integrity::BUILD_085
+            && !integrity::verify_live_run_085(
+                reader, self.game, self.hero, self.count, self.index,
+            ))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Selected character changed. Click Find again.",
@@ -888,6 +908,67 @@ impl VerifiedStats {
         }
         cancelled(cancel)
     }
+}
+
+fn freeze_for_reseal<'a>(
+    session: &Session,
+    reader: &'a Reader,
+    base: usize,
+    cancel: &AtomicBool,
+) -> io::Result<FrozenThreads<'a>> {
+    for _ in 0..32 {
+        cancelled(cancel)?;
+        let frozen = FrozenThreads::acquire(session, reader)?;
+        if !frozen.any_pc(|pc| integrity::pc_in_guard_critical_section_085(base, pc)) {
+            return Ok(frozen);
+        }
+        drop(frozen);
+        thread::sleep(Duration::from_millis(1));
+    }
+    Err(io::Error::other(
+        "Game guard remained busy during Apply. Try again.",
+    ))
+}
+
+fn reseal_guard(reader: &Reader, base: usize, proof: &VerifiedStats) -> io::Result<()> {
+    let run = proof.game;
+    if !integrity::verify_live_run_085(reader, run, proof.hero, proof.count, proof.index) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Selected character changed. Click Find again.",
+        ));
+    }
+    let container = run
+        .checked_sub(integrity::RUN_OFFSET_085)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Run address."))?;
+    let mut mode_a = [0u8; 8];
+    let mut mode_b = [0u8; 8];
+    reader.read(container + integrity::SEAL_MODE_A_OFFSET_085, &mut mode_a)?;
+    reader.read(run, &mut mode_b)?;
+    let request = integrity::seal_request(
+        base,
+        run,
+        u64::from_le_bytes(mode_a),
+        u64::from_le_bytes(mode_b),
+    )
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Run address."))?;
+    let mut instruction = [0u8; 4];
+    reader.read(request.return_pc, &mut instruction)?;
+    if u32::from_le_bytes(instruction) != integrity::SEAL_RETURN_INSTRUCTION {
+        return Err(io::Error::other(
+            "Game guard return point changed. Click Find again.",
+        ));
+    }
+    event(
+        "apply.reseal",
+        format_args!("guard={:#x} source={:#x}", request.guard, request.source),
+    );
+    reader.remote_call(
+        request.function,
+        request.guard,
+        request.source,
+        request.return_pc,
+    )
 }
 
 pub fn apply_stats(
@@ -925,9 +1006,22 @@ pub fn apply_stats(
         }
     }
     let mut writer = None;
-    let integrity_before = (proof.plan.build == integrity::BUILD_085)
+    let reseal = proof.plan.build == integrity::BUILD_085;
+    let frozen = reseal
+        .then(|| freeze_for_reseal(&proof.session, &reader, base, cancel))
+        .transpose()?;
+    let integrity_before = reseal
         .then(|| integrity::read_for_build(&reader, base, &proof.plan.build))
         .transpose()?;
+    if integrity_before
+        .as_ref()
+        .is_some_and(|state| !integrity::allows_write(state))
+    {
+        return Err(io::Error::other(
+            "This game process is already marked and cannot award rewards. Restart the game before applying stats.",
+        ));
+    }
+    let mut restores = Vec::new();
     for field in groups.fields(profile) {
         let target = targets.get(field.key).copied();
         let position = field
@@ -981,13 +1075,20 @@ pub fn apply_stats(
                 }
             }
             cancelled(cancel)?;
-            if let Err(error) = writer
-                .as_ref()
-                .unwrap()
-                .write_value(position.address, after.bytes())
-            {
+            let write_result = if reseal {
+                reader.write_value(position.address, after.bytes())
+            } else {
+                writer
+                    .as_ref()
+                    .unwrap()
+                    .write_value(position.address, after.bytes())
+            };
+            if let Err(error) = write_result {
                 outcome.skipped.insert(field.key, error.to_string());
                 continue;
+            }
+            if reseal {
+                restores.push((position.address, before.bytes().to_vec()));
             }
             if field.read(&reader, &position)?.bytes() != after.bytes() {
                 outcome
@@ -1008,6 +1109,16 @@ pub fn apply_stats(
         outcome.values.insert(field.key, field.display(after));
         outcome.applied.insert(field.key);
     }
+    if reseal
+        && !restores.is_empty()
+        && let Err(error) = reseal_guard(&reader, base, proof)
+    {
+        for (address, bytes) in restores.iter().rev() {
+            let _ = reader.write_value(*address, bytes);
+        }
+        return Err(error);
+    }
+    drop(frozen);
     if let Some(before) = integrity_before.filter(|_| !outcome.applied.is_empty()) {
         outcome.integrity = Some(integrity::observe(
             &proof.session,

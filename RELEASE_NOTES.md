@@ -1,3 +1,9 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.1.9
+
+- On game 0.8.5, Apply pauses the game threads, writes the verified stats, and reseals them with the game's own guard before those threads resume.
+- Refuse another write when that process is already marked; restart the game before rewards can be recorded again.
+- Keep the existing latch observation, and do not clear the latch or patch the game binary.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.1.8
 
 - Add read-only game 0.8.5 integrity-latch diagnostics around each Apply.

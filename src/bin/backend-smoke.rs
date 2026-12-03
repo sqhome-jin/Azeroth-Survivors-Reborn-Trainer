@@ -37,6 +37,68 @@ fn main() {
                 plan.build, plan.array, plan.name, plan.stats, plan.guards
             );
         }
+        "--reseal-once" => {
+            use std::sync::atomic::AtomicBool;
+
+            let _backend = reborn_trainer::Backend::create();
+            let games = reborn_trainer::process::discover().expect("discover");
+            let session = games
+                .select(None, None)
+                .cloned()
+                .expect("no selectable game session; start a run first");
+            let stop = AtomicBool::new(false);
+            let snapshot = reborn_trainer::hunt::find(&session, &stop).expect("find");
+            let Some(proof) = snapshot.stats.as_ref() else {
+                eprintln!(
+                    "build={} character=None layout={:?} mapped={} values={}; start a run before --reseal-once",
+                    snapshot.build,
+                    snapshot.stat_layout,
+                    snapshot.mapped_stats.len(),
+                    snapshot.values.len()
+                );
+                std::process::exit(1);
+            };
+            let current = snapshot
+                .values
+                .get("damage")
+                .copied()
+                .expect("damage was not mapped");
+            let target = if current < 9999 {
+                current + 1
+            } else {
+                current - 1
+            };
+            let mut targets = reborn_trainer::hunt::Targets::new();
+            targets.insert("damage", u32::try_from(target).expect("damage fits"));
+            match reborn_trainer::hunt::apply_stats(proof, &targets, &stop) {
+                Ok(outcome) => {
+                    let integrity = outcome
+                        .integrity
+                        .as_ref()
+                        .map(|observation| {
+                            format!(
+                                "new={:?} reward={:?}",
+                                observation.new_fields, observation.new_reward_blocking_fields
+                            )
+                        })
+                        .unwrap_or_else(|| "none".into());
+                    println!("probe damage={current}->{target} {integrity}");
+                    if outcome.integrity.as_ref().is_some_and(|observation| {
+                        !observation.new_reward_blocking_fields.is_empty()
+                    }) {
+                        std::process::exit(1);
+                    }
+                    targets.insert("damage", u32::try_from(current).expect("damage fits"));
+                    reborn_trainer::hunt::apply_stats(proof, &targets, &stop)
+                        .expect("restore damage");
+                    println!("restored damage={current}");
+                }
+                Err(error) => {
+                    eprintln!("reseal probe failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "--find-once" => {
             use std::sync::atomic::AtomicBool;
 
