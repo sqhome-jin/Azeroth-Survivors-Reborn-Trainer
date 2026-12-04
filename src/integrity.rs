@@ -1,6 +1,7 @@
-//! Read-only diagnostics for the game's sticky integrity latch.
+//! Diagnostics and verified resealing for the game's sticky integrity latch.
 
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,12 +10,21 @@ use crate::process::{Reader, Session};
 use serde::Serialize;
 
 pub const BUILD_085: &str = "9bef919bebf6";
+pub const BUILD_0810: &str = "ac671fe5e171";
+
 const TAMPER_LATCH_RVA_085: usize = 0x0b5a_223c;
 pub const GUARD_OFFSET_085: usize = 0x30;
 pub const SEAL_RVA_085: usize = 0x063c_1378;
 pub const SEAL_RETURN_RVA_085: usize = 0x063c_1458;
 pub const SEAL_MODE_A_OFFSET_085: usize = 0x1710;
 pub const RUN_OFFSET_085: usize = 0x1768;
+
+const TAMPER_LATCH_RVA_0810: usize = 0x0b8e_a67c;
+pub const GUARD_OFFSET_0810: usize = 0x5600;
+pub const SEAL_RVA_0810: usize = 0x0680_28dc;
+pub const SEAL_RETURN_RVA_0810: usize = 0x0680_29d4;
+pub const RUN_OFFSET_0810: usize = 0x90;
+
 pub const SEAL_DISABLED_MODE: u64 = 2;
 pub const SEAL_RETURN_INSTRUCTION: u32 = 0xd65f_03c0;
 
@@ -22,10 +32,16 @@ const GUARD_TWIN_ARMED_OFFSET_085: usize = 0x88;
 const GUARD_TWIN_VEC_OFFSET_085: usize = 0x98;
 const GUARD_TWIN_MIRROR_OFFSET_085: usize = 0x10d0;
 const GUARD_TWIN_SELECTED_OFFSET_085: usize = 0x16d8;
+
+const GUARD_TWIN_ARMED_OFFSET_0810: usize = 0x90;
+const GUARD_TWIN_VEC_OFFSET_0810: usize = 0xa0;
+const GUARD_TWIN_MIRROR_OFFSET_0810: usize = 0x1230;
+const GUARD_TWIN_SELECTED_OFFSET_0810: usize = 0x18f8;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const OBSERVATION_WINDOW: Duration = Duration::from_secs(3);
 
-const FIELD_NAMES: [&str; 16] = [
+const FIELD_NAMES: [&str; 17] = [
     "config",
     "health",
     "max_health",
@@ -42,9 +58,630 @@ const FIELD_NAMES: [&str; 16] = [
     "kit",
     "checks",
     "twin",
+    "event_currency",
 ];
 
-const REWARD_BLOCKING_MASK: u32 = 0xb0c5;
+const REWARD_BLOCKING_MASK: u32 = 0x1_b0c5;
+
+/// How the simulation `Session` container encodes its disabled/idle mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionMode {
+    /// 0.8.5: single `u64` at `Session + offset`, disabled when equal to `2`.
+    WordAt { offset: usize },
+    /// 0.8.10+: `(u64, u64)` at `Session + offset`, disabled when equal to `(2, 0)`.
+    PairAt { offset: usize },
+}
+
+/// Verified addresses and struct offsets for resealing `Guard` around stat writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IntegrityPlan {
+    pub tamper_latch_rva: usize,
+    pub seal_rva: usize,
+    pub seal_return_rva: usize,
+    pub session_guard_offset: usize,
+    pub session_run_offset: usize,
+    pub session_mode: SessionMode,
+    pub twin_armed_offset: usize,
+    pub twin_vec_offset: usize,
+    pub twin_mirror_offset: usize,
+    pub twin_selected_offset: usize,
+    pub player_identity_offset: Option<usize>,
+    pub critical_ranges: Vec<Range<usize>>,
+}
+
+/// Classification of a game binary's tamper-guard behavior.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuardSupport {
+    /// Legacy builds (< 0.8.5) with no sticky tamper latch in `__text`.
+    Absent,
+    /// Builds with a verified `Guard::seal` + `Session` reseal plan.
+    Reseal(IntegrityPlan),
+    /// Fail-closed: `__text` contains a sticky tamper latch, but `Guard::seal`
+    /// or `Session` offsets were not proven. Never perform unsealed writes.
+    UnsupportedLatch { tamper_latch_rva: usize },
+}
+
+impl GuardSupport {
+    pub fn reseal_plan(&self) -> Option<&IntegrityPlan> {
+        match self {
+            Self::Reseal(plan) => Some(plan),
+            Self::Absent | Self::UnsupportedLatch { .. } => None,
+        }
+    }
+
+    pub fn tamper_latch_rva(&self) -> Option<usize> {
+        match self {
+            Self::Absent => None,
+            Self::Reseal(plan) => Some(plan.tamper_latch_rva),
+            Self::UnsupportedLatch { tamper_latch_rva } => Some(*tamper_latch_rva),
+        }
+    }
+}
+
+pub fn plan_085() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: TAMPER_LATCH_RVA_085,
+        seal_rva: SEAL_RVA_085,
+        seal_return_rva: SEAL_RETURN_RVA_085,
+        session_guard_offset: GUARD_OFFSET_085,
+        session_run_offset: RUN_OFFSET_085,
+        session_mode: SessionMode::WordAt {
+            offset: SEAL_MODE_A_OFFSET_085,
+        },
+        twin_armed_offset: GUARD_TWIN_ARMED_OFFSET_085,
+        twin_vec_offset: GUARD_TWIN_VEC_OFFSET_085,
+        twin_mirror_offset: GUARD_TWIN_MIRROR_OFFSET_085,
+        twin_selected_offset: GUARD_TWIN_SELECTED_OFFSET_085,
+        player_identity_offset: Some(0x108),
+        critical_ranges: vec![
+            0x063c_0da4..0x063e_2a00,
+            0x05f5_596c..0x05f5_59d0,
+            0x05f5_5c10..0x05f5_5c38,
+            0x05f7_9064..0x05f7_90f4,
+        ],
+    }
+}
+
+pub fn plan_0810() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: TAMPER_LATCH_RVA_0810,
+        seal_rva: SEAL_RVA_0810,
+        seal_return_rva: SEAL_RETURN_RVA_0810,
+        session_guard_offset: GUARD_OFFSET_0810,
+        session_run_offset: RUN_OFFSET_0810,
+        session_mode: SessionMode::PairAt { offset: 0 },
+        twin_armed_offset: GUARD_TWIN_ARMED_OFFSET_0810,
+        twin_vec_offset: GUARD_TWIN_VEC_OFFSET_0810,
+        twin_mirror_offset: GUARD_TWIN_MIRROR_OFFSET_0810,
+        twin_selected_offset: GUARD_TWIN_SELECTED_OFFSET_0810,
+        player_identity_offset: Some(0xf0),
+        critical_ranges: vec![
+            0x0680_0f68..0x0681_2000,
+            0x0509_bfb0..0x0509_c2b0,
+            0x0606_e8dc..0x0606_e964,
+            0x0606_eba8..0x0606_ebe8,
+            0x0609_53c4..0x0609_5478,
+        ],
+    }
+}
+
+pub fn for_build(build: &str) -> GuardSupport {
+    match build {
+        BUILD_085 => GuardSupport::Reseal(plan_085()),
+        BUILD_0810 => GuardSupport::Reseal(plan_0810()),
+        _ => GuardSupport::Absent,
+    }
+}
+
+/// Analyzes the Mach-O `__TEXT,__text` section to locate the sticky tamper latch,
+/// `Guard::seal`, `Guard::check`, and `Session` offsets dynamically, falling back
+/// to verified build presets or failing closed when an unknown tamper latch exists.
+pub fn analyze_mach_o(
+    build: &str,
+    text_rva: usize,
+    text: &[u8],
+    array: [usize; 4],
+) -> GuardSupport {
+    let Some((ldset_index, tamper_latch_rva)) = find_tamper_latch(text_rva, text) else {
+        return for_build(build);
+    };
+    if let Some(decoded) =
+        decode_guard_from_text(text_rva, text, array, ldset_index, tamper_latch_rva)
+    {
+        return GuardSupport::Reseal(decoded);
+    }
+    match for_build(build) {
+        GuardSupport::Reseal(preset) => GuardSupport::Reseal(preset),
+        GuardSupport::Absent | GuardSupport::UnsupportedLatch { .. } => {
+            GuardSupport::UnsupportedLatch { tamper_latch_rva }
+        }
+    }
+}
+
+fn word_at(text: &[u8], index: usize) -> Option<u32> {
+    let offset = index.checked_mul(4)?;
+    let bytes = text.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn decode_bl(rva: usize, word: u32) -> Option<usize> {
+    if word & 0xfc00_0000 != 0x9400_0000 {
+        return None;
+    }
+    let mut imm26 = (word & 0x03ff_ffff) as isize;
+    if imm26 & (1 << 25) != 0 {
+        imm26 -= 1 << 26;
+    }
+    rva.checked_add_signed(imm26 * 4)
+}
+
+fn decode_adrp(rva: usize, word: u32) -> Option<(u8, usize)> {
+    if word & 0x9f00_0000 != 0x9000_0000 {
+        return None;
+    }
+    let rd = (word & 31) as u8;
+    let immlo = ((word >> 29) & 3) as isize;
+    let immhi = ((word >> 5) & 0x7ffff) as isize;
+    let mut imm = (immhi << 2) | immlo;
+    if imm & (1 << 20) != 0 {
+        imm -= 1 << 21;
+    }
+    let page = (rva & !0xfff).checked_add_signed(imm * 4096)?;
+    Some((rd, page))
+}
+
+fn find_tamper_latch(text_rva: usize, text: &[u8]) -> Option<(usize, usize)> {
+    let mut matches = Vec::new();
+    for (index, chunk) in text.chunks_exact(4).enumerate() {
+        if chunk[3] != 0xb8 {
+            continue;
+        }
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        // `ldset w0, wRt, [xRn]` (atomic bitwise OR into the 32-bit sticky latch).
+        if word & 0xffe0_fc00 != 0xb820_3000 {
+            continue;
+        }
+        let base_reg = ((word >> 5) & 31) as u8;
+        let mut add_imm = None;
+        let mut page_rva = None;
+        for back in 1..=6 {
+            let Some(prev_idx) = index.checked_sub(back) else {
+                break;
+            };
+            let prev = word_at(text, prev_idx)?;
+            let prev_rva = text_rva + prev_idx * 4;
+            if add_imm.is_none()
+                && prev & 0xffc0_0000 == 0x9100_0000
+                && (prev & 31) as u8 == base_reg
+                && ((prev >> 5) & 31) as u8 == base_reg
+            {
+                add_imm = Some(((prev >> 10) & 0xfff) as usize);
+                continue;
+            }
+            if let Some((rd, page)) = decode_adrp(prev_rva, prev)
+                && rd == base_reg
+            {
+                page_rva = Some(page);
+                break;
+            }
+        }
+        if let (Some(page), Some(imm)) = (page_rva, add_imm) {
+            matches.push((index, page + imm));
+        }
+    }
+    (matches.len() == 1).then(|| matches[0])
+}
+
+fn decode_guard_from_text(
+    text_rva: usize,
+    text: &[u8],
+    array: [usize; 4],
+    ldset_index: usize,
+    tamper_latch_rva: usize,
+) -> Option<IntegrityPlan> {
+    let word_count = text.len() / 4;
+    let text_end_rva = text_rva + word_count * 4;
+    let ldset_rva = text_rva + ldset_index * 4;
+
+    // Collect every `bl` instruction `(call_idx, call_rva, target_rva)` in a single pass
+    // so subsequent cross-reference lookups never rescan the full `__text` section.
+    let mut bl_calls = Vec::new();
+    for (idx, chunk) in text.chunks_exact(4).enumerate() {
+        if chunk[3] & 0xfc != 0x94 {
+            continue;
+        }
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let rva = text_rva + idx * 4;
+        if let Some(target) = decode_bl(rva, word) {
+            bl_calls.push((idx, rva, target));
+        }
+    }
+
+    // 1. Locate `mark_tampered` entry and `Guard::check` via `bl check; cbz w0, +8; bl mark_tampered`.
+    let mark_window = ldset_rva.saturating_sub(0x30)..=ldset_rva;
+    let mut mark_rva = None;
+    let mut check_rva = None;
+    let mut check_call_sites = Vec::new();
+    for &(idx, rva, target) in &bl_calls {
+        if idx < 2 || !mark_window.contains(&target) {
+            continue;
+        }
+        // `cbz w0, +8` (`0x3400_0040`) preceded by `bl check_rva`.
+        if word_at(text, idx - 1)? != 0x3400_0040 {
+            continue;
+        }
+        let call_rva = rva - 8;
+        let candidate_check = decode_bl(call_rva, word_at(text, idx - 2)?)?;
+        if let Some(existing) = mark_rva
+            && existing != target
+        {
+            return None;
+        }
+        if let Some(existing) = check_rva
+            && existing != candidate_check
+        {
+            return None;
+        }
+        mark_rva = Some(target);
+        check_rva = Some(candidate_check);
+        check_call_sites.push(call_rva);
+    }
+    let check_rva = check_rva?;
+    if check_call_sites.is_empty() || check_rva < text_rva || check_rva >= text_end_rva {
+        return None;
+    }
+
+    // 2. First in-module `bl` inside `Guard::check` is `compute_integrity`.
+    let check_start_idx = (check_rva - text_rva) / 4;
+    let mut compute_integrity_rva = None;
+    for idx in check_start_idx..(check_start_idx + 32).min(word_count) {
+        let rva = text_rva + idx * 4;
+        if let Some(target) = decode_bl(rva, word_at(text, idx)?)
+            && (text_rva..text_end_rva).contains(&target)
+        {
+            compute_integrity_rva = Some(target);
+            break;
+        }
+    }
+    let compute_integrity_rva = compute_integrity_rva?;
+
+    // 3. `compute_integrity` has two callers: `Guard::check` and `Guard::seal`.
+    let mut seal_compute_call = None;
+    for &(_, rva, target) in &bl_calls {
+        if target == compute_integrity_rva && !(check_rva..check_rva + 0x100).contains(&rva) {
+            if seal_compute_call.is_some() {
+                return None;
+            }
+            seal_compute_call = Some(rva);
+        }
+    }
+    let seal_compute_call = seal_compute_call?;
+
+    // 4. Find `Guard::seal` entry and its `bl` call sites in `Session`.
+    let seal_window = seal_compute_call.saturating_sub(0x40)..=seal_compute_call;
+    let mut seal_rva = None;
+    let mut seal_call_sites = Vec::new();
+    for &(_, rva, target) in &bl_calls {
+        if seal_window.contains(&target) {
+            if let Some(existing) = seal_rva
+                && existing != target
+            {
+                return None;
+            }
+            seal_rva = Some(target);
+            seal_call_sites.push(rva);
+        }
+    }
+    let seal_rva = seal_rva?;
+    if seal_call_sites.is_empty() {
+        return None;
+    }
+
+    let seal_start_idx = (seal_rva - text_rva) / 4;
+    let mut seal_return_rva = None;
+    for idx in seal_start_idx..(seal_start_idx + 96).min(word_count) {
+        if word_at(text, idx)? == SEAL_RETURN_INSTRUCTION {
+            seal_return_rva = Some(text_rva + idx * 4);
+            break;
+        }
+    }
+    let seal_return_rva = seal_return_rva?;
+    let seal_end_idx = (seal_return_rva - text_rva) / 4;
+
+    // 5. Extract `Guard` field offsets inside `Guard::seal` (`x19` = guard, `x20` = source Run).
+    let [selected_offset, _, array_ptr_offset, _] = array;
+    let mut twin_vec_offset = None;
+    let mut twin_mirror_offset = None;
+    let mut twin_selected_offset = None;
+    let mut twin_armed_offset = None;
+    let mut twin_hash_rva = None;
+
+    for idx in seal_start_idx..seal_end_idx {
+        let w = word_at(text, idx)?;
+        let rva = text_rva + idx * 4;
+        // `ldr x0, [x19, #ptr_off]` paired near `ldr x1, [x20, #array_ptr_offset]`.
+        if w & 0xffc0_03ff == (0xf940_0000 | (19 << 5)) {
+            let ptr_off = (((w >> 10) & 0xfff) as usize) * 8;
+            if ptr_off >= 8 {
+                twin_vec_offset = Some(ptr_off - 8);
+            }
+        }
+        // `str q0, [x19, #twin_mirror_offset]`.
+        if w & 0xffc0_03ff == (0x3d80_0000 | (19 << 5)) {
+            twin_mirror_offset = Some((((w >> 10) & 0xfff) as usize) * 16);
+        }
+        // `ldr xTmp, [x20, #selected_offset]` followed soon by `str xTmp, [x19, #twin_selected_offset]`.
+        if w & 0xffc0_03e0 == (0xf940_0000 | (20 << 5))
+            && (((w >> 10) & 0xfff) as usize) * 8 == selected_offset
+        {
+            let tmp_reg = w & 31;
+            for lookahead in 1..=8 {
+                if idx + lookahead >= seal_end_idx {
+                    break;
+                }
+                let wn = word_at(text, idx + lookahead)?;
+                if wn & 0xffc0_03ff == (0xf900_0000 | (19 << 5) | tmp_reg) {
+                    twin_selected_offset = Some((((wn >> 10) & 0xfff) as usize) * 8);
+                    break;
+                }
+            }
+        }
+        // `add x0, x19, #twin_armed_offset` immediately before `bl twin_hash`.
+        if w & 0xffc0_03ff == (0x9100_0000 | (19 << 5))
+            && let Some(next_w) = word_at(text, idx + 1)
+            && let Some(target) = decode_bl(rva + 4, next_w)
+            && target != compute_integrity_rva
+            && (text_rva..text_end_rva).contains(&target)
+        {
+            twin_armed_offset = Some(((w >> 10) & 0xfff) as usize);
+            twin_hash_rva = Some(target);
+        }
+    }
+
+    let twin_vec_offset = twin_vec_offset?;
+    let expected_mirror = (twin_vec_offset + 0x18) + (array_ptr_offset - 8);
+    let expected_selected = (twin_vec_offset + 0x18) + selected_offset;
+    let twin_mirror_offset = twin_mirror_offset.filter(|&off| off == expected_mirror)?;
+    let twin_selected_offset = twin_selected_offset.filter(|&off| off == expected_selected)?;
+    let twin_armed_offset = twin_armed_offset?;
+
+    // 6. Decode `Session` -> `Guard` offset, `Session` -> `Run` offset, and `SessionMode`
+    // from the `Guard::check` and `Guard::seal` call sites.
+    let all_sites: Vec<usize> = check_call_sites
+        .iter()
+        .copied()
+        .chain(seal_call_sites.iter().copied())
+        .collect();
+    let (session_guard_offset, session_run_offset) =
+        decode_session_offsets(text_rva, text, &all_sites)?;
+    let session_mode = decode_session_mode(text_rva, text, &all_sites, session_run_offset)?;
+
+    // 7. Extract optional `Player` identity offset (`health_offset - 8`) from `compute_integrity`.
+    let player_identity_offset =
+        decode_player_identity_offset(text_rva, text, compute_integrity_rva, array[3]);
+
+    // 8. Build critical-section RVA ranges covering guard routines, their in-module helpers,
+    // and every `Session` check/seal call site.
+    let guard_lo = twin_hash_rva
+        .unwrap_or(seal_rva)
+        .min(seal_rva)
+        .min(check_rva);
+    let guard_hi = (compute_integrity_rva + 0x8000).min(text_end_rva);
+    let mut critical_ranges = Vec::new();
+    critical_ranges.push(guard_lo..guard_hi);
+
+    let comp_start_idx = (compute_integrity_rva - text_rva) / 4;
+    for idx in comp_start_idx..(comp_start_idx + 1200).min(word_count) {
+        let w = word_at(text, idx)?;
+        if w == SEAL_RETURN_INSTRUCTION {
+            break;
+        }
+        let rva = text_rva + idx * 4;
+        if let Some(callee) = decode_bl(rva, w)
+            && (text_rva..text_end_rva).contains(&callee)
+            && !(guard_lo..guard_hi).contains(&callee)
+            // Exclude cold panic/stub tails at the very end of `__text`.
+            && callee + 0x80000 < text_end_rva
+        {
+            let range = callee..(callee + 0x300).min(text_end_rva);
+            if !critical_ranges
+                .iter()
+                .any(|existing| existing.start == range.start)
+            {
+                critical_ranges.push(range);
+            }
+        }
+    }
+    for site in all_sites {
+        critical_ranges.push(site.saturating_sub(0x30)..(site + 0x30).min(text_end_rva));
+    }
+
+    Some(IntegrityPlan {
+        tamper_latch_rva,
+        seal_rva,
+        seal_return_rva,
+        session_guard_offset,
+        session_run_offset,
+        session_mode,
+        twin_armed_offset,
+        twin_vec_offset,
+        twin_mirror_offset,
+        twin_selected_offset,
+        player_identity_offset,
+        critical_ranges,
+    })
+}
+
+fn decode_reg_plus_offset(window: &[u32], pos: usize, dst: u8) -> Option<(u8, usize)> {
+    let w = window[pos];
+    // `add xDst, xBase, #imm12` (with optional lsl #12).
+    if w & 0xff80_001f == (0x9100_0000 | dst as u32) {
+        let base = ((w >> 5) & 31) as u8;
+        let shift = if (w >> 22) & 1 != 0 { 12 } else { 0 };
+        let imm = (((w >> 10) & 0xfff) as usize) << shift;
+        if base != 31 {
+            return Some((base, imm));
+        }
+    }
+    // `add xDst, xBase, xOffReg` preceded by `movz wOffReg, #imm16`.
+    if w & 0xffe0_fc1f == (0x8b00_0000 | dst as u32) {
+        let base = ((w >> 5) & 31) as u8;
+        let off_reg = ((w >> 16) & 31) as u8;
+        if base != 31 && off_reg != 31 {
+            for back in (0..pos).rev() {
+                let pw = window[back];
+                if pw & 0x7f80_001f == (0x5280_0000 | off_reg as u32) {
+                    let shift = (((pw >> 21) & 3) as usize) * 16;
+                    let imm = (((pw >> 5) & 0xffff) as usize) << shift;
+                    return Some((base, imm));
+                }
+                if (pw & 31) as u8 == off_reg {
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_session_offsets(
+    text_rva: usize,
+    text: &[u8],
+    call_sites: &[usize],
+) -> Option<(usize, usize)> {
+    for &site in call_sites {
+        let end_idx = (site - text_rva) / 4;
+        let start_idx = end_idx.saturating_sub(16);
+        let window: Vec<u32> = (start_idx..end_idx)
+            .filter_map(|i| word_at(text, i))
+            .collect();
+        let mut guard_candidate = None;
+        let mut run_candidates = Vec::new();
+        for pos in 0..window.len() {
+            if let Some((base, off)) = decode_reg_plus_offset(&window, pos, 0) {
+                guard_candidate = Some((base, off));
+            }
+            if let Some((base, off)) = decode_reg_plus_offset(&window, pos, 1) {
+                run_candidates.push((base, off));
+            }
+            // `csel x1, xzr, xTmp, eq` (`0x9a80_03e1 | (rm << 16)`).
+            let w = window[pos];
+            if w & 0xffe0_ffff == 0x9a80_03e1 {
+                let rm = ((w >> 16) & 31) as u8;
+                for prev in (0..pos).rev() {
+                    if let Some((base, off)) = decode_reg_plus_offset(&window, prev, rm) {
+                        run_candidates.push((base, off));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((g_base, g_off)) = guard_candidate {
+            for (r_base, r_off) in run_candidates {
+                if r_base == g_base && r_off != g_off {
+                    return Some((g_off, r_off));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_session_mode(
+    text_rva: usize,
+    text: &[u8],
+    call_sites: &[usize],
+    session_run_offset: usize,
+) -> Option<SessionMode> {
+    for &site in call_sites {
+        let end_idx = (site - text_rva) / 4;
+        let start_idx = end_idx.saturating_sub(20);
+        let window: Vec<u32> = (start_idx..end_idx)
+            .filter_map(|i| word_at(text, i))
+            .collect();
+        for pos in 0..window.len() {
+            let w = window[pos];
+            // 0.8.10+: `ldp x9, x8, [xBase, #off]` (` base != sp `) followed by `eor x9, x9, #0x2` (`0xd27f0129`).
+            if w & 0xffc0_0000 == 0xa940_0000 {
+                let rn = ((w >> 5) & 31) as u8;
+                let rt = (w & 31) as u8;
+                let imm7 = ((w >> 15) & 0x7f) as isize;
+                if rn != 31 && imm7 < 64 {
+                    let offset = (imm7 as usize) * 8;
+                    if window.get(pos + 1).is_some_and(|&nw| {
+                        nw & 0xffff_fc00 == 0xd27f_0000
+                            && (nw & 31) as u8 == rt
+                            && ((nw >> 5) & 31) as u8 == rt
+                    }) {
+                        return Some(SessionMode::PairAt { offset });
+                    }
+                }
+            }
+            // 0.8.5: `ldr xTmp, [xBase, #off]` (`off != session_run_offset`) followed by `cmp xTmp, #2`.
+            if w & 0xffc0_0000 == 0xf940_0000 {
+                let rn = ((w >> 5) & 31) as u8;
+                let rt = (w & 31) as u8;
+                let offset = (((w >> 10) & 0xfff) as usize) * 8;
+                if rn != 31
+                    && offset != session_run_offset
+                    && offset > 0
+                    && window
+                        .get(pos + 1)
+                        .is_some_and(|&nw| nw == (0xf100_081f | ((rt as u32) << 5)))
+                {
+                    return Some(SessionMode::WordAt { offset });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_player_identity_offset(
+    text_rva: usize,
+    text: &[u8],
+    compute_integrity_rva: usize,
+    stride: usize,
+) -> Option<usize> {
+    let start_idx = (compute_integrity_rva - text_rva) / 4;
+    let word_count = text.len() / 4;
+    // Find the player loop register (`madd xEnd, xCount, xStride, xPlayerPtr` where stride matches).
+    let mut player_reg = None;
+    let mut loop_start = start_idx;
+    for idx in start_idx..(start_idx + 600).min(word_count) {
+        let w = word_at(text, idx)?;
+        if w & 0x7f80_0000 == 0x5280_0000 && (((w >> 5) & 0xffff) as usize) == stride {
+            let stride_reg = (w & 31) as u8;
+            if let Some(nw) = word_at(text, idx + 1)
+                && nw & 0xffe0_8000 == 0x9b00_0000
+                && (((nw >> 16) & 31) as u8 == stride_reg || ((nw >> 5) & 31) as u8 == stride_reg)
+            {
+                player_reg = Some(((nw >> 10) & 31) as u8);
+                loop_start = idx + 2;
+                break;
+            }
+        }
+    }
+    let player_reg = player_reg?;
+    for idx in loop_start..(loop_start + 120).min(word_count) {
+        let w = word_at(text, idx)?;
+        // First 12-byte Decimal load (`ldr xTmp, [xPlayer, #health_off]` then `ldr wTmp, [xPlayer, #health_off + 8]`).
+        if w & 0xffc0_03e0 == (0xf940_0000 | ((player_reg as u32) << 5)) {
+            let off = (((w >> 10) & 0xfff) as usize) * 8;
+            if (0x88..0x180).contains(&off) {
+                for look in 1..=10 {
+                    if let Some(lw) = word_at(text, idx + look)
+                        && lw & 0xffc0_03e0 == (0xb940_0000 | ((player_reg as u32) << 5))
+                        && (((lw >> 10) & 0xfff) as usize) * 4 == off + 8
+                    {
+                        return Some(off - 8);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,31 +733,65 @@ pub struct SealRequest {
     pub return_pc: usize,
 }
 
-/// Selects the guard and source object hashed by the 0.8.5 simulation loop.
-///
-/// The simulation container keeps `Guard` at `+0x30`, `mode_a` at `+0x1710`,
-/// and the live `Run` (`VerifiedStats.game`) at `+0x1768`. Either mode word
-/// being 2 makes the game hash no player data; otherwise it hashes `Run`.
-pub fn seal_request(base: usize, run: usize, mode_a: u64, mode_b: u64) -> Option<SealRequest> {
-    let container = run.checked_sub(RUN_OFFSET_085)?;
-    let source = if mode_a == SEAL_DISABLED_MODE || mode_b == SEAL_DISABLED_MODE {
+/// Selects the guard and source object hashed by the simulation loop.
+pub fn seal_request(
+    plan: &IntegrityPlan,
+    base: usize,
+    run: usize,
+    mode_a_disabled: bool,
+    mode_b: u64,
+) -> Option<SealRequest> {
+    let container = run.checked_sub(plan.session_run_offset)?;
+    let guard = container.checked_add(plan.session_guard_offset)?;
+    let source = if mode_a_disabled || mode_b == SEAL_DISABLED_MODE {
         0
     } else {
         run
     };
     Some(SealRequest {
-        function: base + SEAL_RVA_085,
-        guard: container + GUARD_OFFSET_085,
+        function: base.checked_add(plan.seal_rva)?,
+        guard,
         source,
-        return_pc: base + SEAL_RETURN_RVA_085,
+        return_pc: base.checked_add(plan.seal_return_rva)?,
     })
+}
+
+pub fn read_session_mode_disabled(
+    reader: &Reader,
+    container: usize,
+    mode: SessionMode,
+) -> io::Result<bool> {
+    match mode {
+        SessionMode::WordAt { offset } => {
+            let mut raw = [0u8; 8];
+            reader.read(
+                container.checked_add(offset).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Invalid Session mode address.")
+                })?,
+                &mut raw,
+            )?;
+            Ok(u64::from_le_bytes(raw) == SEAL_DISABLED_MODE)
+        }
+        SessionMode::PairAt { offset } => {
+            let mut raw = [0u8; 16];
+            reader.read(
+                container.checked_add(offset).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Invalid Session mode address.")
+                })?,
+                &mut raw,
+            )?;
+            let first = u64::from_le_bytes(raw[..8].try_into().unwrap());
+            let second = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            Ok(first == SEAL_DISABLED_MODE && second == 0)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct GuardSnapshot {
     armed: u64,
     twin_armed: u64,
-    mode_a: u64,
+    mode_a_disabled: bool,
     mode_b: u64,
     twin_vec: [usize; 3],
     twin_mirror: [usize; 3],
@@ -136,7 +807,7 @@ fn guard_matches_live_run(
     let [cap, ptr, len] = snapshot.twin_vec;
     snapshot.armed == 1
         && snapshot.twin_armed == 1
-        && snapshot.mode_a != SEAL_DISABLED_MODE
+        && !snapshot.mode_a_disabled
         && snapshot.mode_b != SEAL_DISABLED_MODE
         && (1..=64).contains(&cap)
         && cap >= count
@@ -148,25 +819,30 @@ fn guard_matches_live_run(
         && snapshot.twin_selected == selected
 }
 
-fn read_guard_snapshot(reader: &Reader, run: usize) -> io::Result<GuardSnapshot> {
+fn read_guard_snapshot(
+    reader: &Reader,
+    plan: &IntegrityPlan,
+    run: usize,
+) -> io::Result<GuardSnapshot> {
     let container = run
-        .checked_sub(RUN_OFFSET_085)
+        .checked_sub(plan.session_run_offset)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Run address."))?;
-    let guard = container + GUARD_OFFSET_085;
+    let guard = container
+        .checked_add(plan.session_guard_offset)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Guard address."))?;
     let mut armed = [0u8; 8];
     let mut twin_armed = [0u8; 8];
-    let mut mode_a = [0u8; 8];
     let mut mode_b = [0u8; 8];
     let mut twin_vec_raw = [0u8; 24];
     let mut twin_mirror_raw = [0u8; 24];
     let mut twin_selected = [0u8; 8];
     reader.read(guard, &mut armed)?;
-    reader.read(guard + GUARD_TWIN_ARMED_OFFSET_085, &mut twin_armed)?;
-    reader.read(container + SEAL_MODE_A_OFFSET_085, &mut mode_a)?;
+    reader.read(guard + plan.twin_armed_offset, &mut twin_armed)?;
+    let mode_a_disabled = read_session_mode_disabled(reader, container, plan.session_mode)?;
     reader.read(run, &mut mode_b)?;
-    reader.read(guard + GUARD_TWIN_VEC_OFFSET_085, &mut twin_vec_raw)?;
-    reader.read(guard + GUARD_TWIN_MIRROR_OFFSET_085, &mut twin_mirror_raw)?;
-    reader.read(guard + GUARD_TWIN_SELECTED_OFFSET_085, &mut twin_selected)?;
+    reader.read(guard + plan.twin_vec_offset, &mut twin_vec_raw)?;
+    reader.read(guard + plan.twin_mirror_offset, &mut twin_mirror_raw)?;
+    reader.read(guard + plan.twin_selected_offset, &mut twin_selected)?;
     let words = |raw: [u8; 24]| {
         [
             usize::from_le_bytes(raw[..8].try_into().unwrap()),
@@ -177,7 +853,7 @@ fn read_guard_snapshot(reader: &Reader, run: usize) -> io::Result<GuardSnapshot>
     Ok(GuardSnapshot {
         armed: u64::from_le_bytes(armed),
         twin_armed: u64::from_le_bytes(twin_armed),
-        mode_a: u64::from_le_bytes(mode_a),
+        mode_a_disabled,
         mode_b: u64::from_le_bytes(mode_b),
         twin_vec: words(twin_vec_raw),
         twin_mirror: words(twin_mirror_raw),
@@ -185,18 +861,19 @@ fn read_guard_snapshot(reader: &Reader, run: usize) -> io::Result<GuardSnapshot>
     })
 }
 
-/// Confirms that `run` is the live `Session + 0x1768` instance backed by an
-/// initialized `Guard` at `Session + 0x30`, rather than a stale stack copy or
-/// the `Guard`'s own twin player array.
-pub fn verify_live_run_085(
+/// Confirms that `run` is the live `Session + session_run_offset` instance backed
+/// by an initialized `Guard` at `Session + session_guard_offset`, rather than a
+/// stale stack copy or the `Guard`'s own twin player array.
+pub fn verify_live_run(
     reader: &Reader,
+    plan: &IntegrityPlan,
     run: usize,
     hero: usize,
     count: usize,
     selected: usize,
 ) -> bool {
     for attempt in 0..3 {
-        let Ok(snapshot) = read_guard_snapshot(reader, run) else {
+        let Ok(snapshot) = read_guard_snapshot(reader, plan, run) else {
             return false;
         };
         if guard_matches_live_run(&snapshot, hero, count, selected) {
@@ -210,44 +887,40 @@ pub fn verify_live_run_085(
     false
 }
 
-/// Returns true when `pc` is inside `Guard::seal`, `Guard::check`, `seal_of`,
-/// or one of their check-and-latch call sites in 0.8.5.
-pub fn pc_in_guard_critical_section_085(base: usize, pc: usize) -> bool {
-    let Some(rva) = pc.checked_sub(base) else {
+/// Returns true when `addr` (`pc` or `lr`) falls inside `Guard::seal`,
+/// `Guard::check`, `compute_integrity`, `twin_hash`, or one of their call sites.
+pub fn addr_in_guard_critical_section(plan: &IntegrityPlan, base: usize, addr: usize) -> bool {
+    let Some(rva) = addr.checked_sub(base) else {
         return false;
     };
-    (0x063c_0da4..0x063e_2a00).contains(&rva)
-        || (0x05f5_596c..0x05f5_59d0).contains(&rva)
-        || (0x05f5_5c10..0x05f5_5c38).contains(&rva)
-        || (0x05f7_9064..0x05f7_90f4).contains(&rva)
+    plan.critical_ranges
+        .iter()
+        .any(|range| range.contains(&rva))
 }
 
 pub fn allows_write(state: &State) -> bool {
     state.raw_mask == 0
 }
 
-pub fn read_for_build(reader: &Reader, base: usize, build: &str) -> io::Result<State> {
-    let rva = match build {
-        BUILD_085 => TAMPER_LATCH_RVA_085,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Build {build} has no verified integrity-latch mapping."),
-            ));
-        }
-    };
+pub fn read_latch(
+    reader: &Reader,
+    base: usize,
+    build: &str,
+    tamper_latch_rva: usize,
+) -> io::Result<State> {
     let address = base
-        .checked_add(rva)
+        .checked_add(tamper_latch_rva)
         .ok_or_else(|| io::Error::other("Invalid integrity-latch address."))?;
     let mut raw = [0; 4];
     reader.read(address, &mut raw)?;
     Ok(state(build, u32::from_le_bytes(raw)))
 }
 
-pub fn observe(
+pub fn observe_latch(
     session: &Session,
     base: usize,
     build: &str,
+    tamper_latch_rva: usize,
     before: State,
     stop: &AtomicBool,
 ) -> io::Result<Observation> {
@@ -261,7 +934,7 @@ pub fn observe(
                 "Integrity observation stopped.",
             ));
         }
-        after = read_for_build(&reader, base, build)?;
+        after = read_latch(&reader, base, build, tamper_latch_rva)?;
         if after.raw_mask != before.raw_mask {
             break;
         }
@@ -300,34 +973,57 @@ mod tests {
 
     #[test]
     fn keeps_latch_field_order_stable() {
-        assert_eq!(FIELD_NAMES.len(), 16);
+        assert_eq!(FIELD_NAMES.len(), 17);
         assert_eq!(FIELD_NAMES[0], "config");
         assert_eq!(FIELD_NAMES[15], "twin");
+        assert_eq!(FIELD_NAMES.get(16).copied(), Some("event_currency"));
     }
 
     #[test]
-    fn seal_request_follows_the_periodic_check() {
+    fn decodes_0810_event_currency_as_reward_blocking() {
+        let value = state(BUILD_0810, 1 << 16);
+        assert_eq!(value.active_fields, vec!["event_currency"]);
+        assert_eq!(value.reward_blocking_fields, vec!["event_currency"]);
+        assert!(value.reward_blocked);
+    }
+
+    #[test]
+    fn seal_request_follows_periodic_check_for_both_085_and_0810() {
         let base = 0x1000_0000_0000;
         let container = 0x2000_0000_0000;
-        let run = container + RUN_OFFSET_085;
-        let live = seal_request(base, run, 0, 1).unwrap();
-        assert_eq!(live.function, base + SEAL_RVA_085);
-        assert_eq!(live.guard, container + GUARD_OFFSET_085);
-        assert_eq!(live.source, run);
-        assert_eq!(live.return_pc, base + SEAL_RETURN_RVA_085);
+
+        let p085 = plan_085();
+        let run_085 = container + RUN_OFFSET_085;
+        let live_085 = seal_request(&p085, base, run_085, false, 1).unwrap();
+        assert_eq!(live_085.function, base + SEAL_RVA_085);
+        assert_eq!(live_085.guard, container + GUARD_OFFSET_085);
+        assert_eq!(live_085.source, run_085);
+        assert_eq!(live_085.return_pc, base + SEAL_RETURN_RVA_085);
         assert_eq!(
-            seal_request(base, run, SEAL_DISABLED_MODE, 0)
+            seal_request(&p085, base, run_085, true, 0).unwrap().source,
+            0
+        );
+        assert_eq!(
+            seal_request(&p085, base, run_085, false, SEAL_DISABLED_MODE)
                 .unwrap()
                 .source,
             0
         );
+        assert!(seal_request(&p085, base, RUN_OFFSET_085 - 1, false, 1).is_none());
+
+        let p0810 = plan_0810();
+        let run_0810 = container + RUN_OFFSET_0810;
+        let live_0810 = seal_request(&p0810, base, run_0810, false, 1).unwrap();
+        assert_eq!(live_0810.function, base + SEAL_RVA_0810);
+        assert_eq!(live_0810.guard, container + GUARD_OFFSET_0810);
+        assert_eq!(live_0810.source, run_0810);
+        assert_eq!(live_0810.return_pc, base + SEAL_RETURN_RVA_0810);
         assert_eq!(
-            seal_request(base, run, 0, SEAL_DISABLED_MODE)
+            seal_request(&p0810, base, run_0810, true, 1)
                 .unwrap()
                 .source,
             0
         );
-        assert!(seal_request(base, RUN_OFFSET_085 - 1, 0, 1).is_none());
     }
 
     #[test]
@@ -337,7 +1033,7 @@ mod tests {
         let valid = GuardSnapshot {
             armed: 1,
             twin_armed: 1,
-            mode_a: 0,
+            mode_a_disabled: false,
             mode_b: 1,
             twin_vec: [4, twin, 1],
             twin_mirror: [4, twin, 1],
@@ -355,16 +1051,112 @@ mod tests {
         assert!(!guard_matches_live_run(&unsealed, hero, 1, 0));
 
         let mut disabled = valid;
-        disabled.mode_a = SEAL_DISABLED_MODE;
+        disabled.mode_a_disabled = true;
         assert!(!guard_matches_live_run(&disabled, hero, 1, 0));
     }
 
     #[test]
     fn marked_process_rejects_another_write() {
-        let clean = state(BUILD_085, 0);
-        let marked = state(BUILD_085, 1 << 12);
+        let clean = state(BUILD_0810, 0);
+        let marked = state(BUILD_0810, 1 << 12);
         assert!(allows_write(&clean));
         assert!(!allows_write(&marked));
         assert!(marked.reward_blocked);
+    }
+
+    #[test]
+    fn critical_section_covers_0810_guard_callees_and_session_sites() {
+        let base = 0x1_0000_0000usize;
+        let plan = plan_0810();
+        for rva in [
+            0x0680_0f68, // twin_hash
+            SEAL_RVA_0810,
+            0x0680_2a10, // Guard::check
+            0x0680_a6c4, // mark_tampered
+            0x0680_a7ec, // compute_integrity
+            0x0509_bfb0, // compute_integrity formatting helper
+            0x0606_e914, // Session pre-step check
+            0x0606_ebd4, // Session post-step seal
+            0x0609_53ec, // Session pre-action check
+            0x0609_546c, // Session post-action seal
+        ] {
+            assert!(
+                addr_in_guard_critical_section(&plan, base, base + rva),
+                "expected RVA {rva:#x} to be inside 0.8.10 critical section"
+            );
+        }
+        assert!(!addr_in_guard_critical_section(
+            &plan,
+            base,
+            base + 0x0010_0000
+        ));
+        assert!(!addr_in_guard_critical_section(&plan, base, base - 4));
+    }
+
+    #[test]
+    fn fails_closed_when_latch_is_present_without_decodable_guard() {
+        // `__text` at RVA 0x1000 containing only `adrp x8, +0x10000; add x8, x8, #0x67c; ldset w0, w8, [x8]`.
+        let words = [
+            0x9000_0088u32, // adrp x8, +0x10000
+            0x9119_f108,    // add x8, x8, #0x67c
+            0xb820_3108,    // ldset w0, w8, [x8]
+            0xd65f_03c0,    // ret
+        ];
+        let mut text = Vec::new();
+        for w in words {
+            text.extend_from_slice(&w.to_le_bytes());
+        }
+        let support = analyze_mach_o("futurebuild00", 0x1000, &text, [6208, 4488, 4480, 9688]);
+        assert_eq!(
+            support,
+            GuardSupport::UnsupportedLatch {
+                tamper_latch_rva: 0x1167c
+            }
+        );
+    }
+
+    #[test]
+    fn dynamically_decodes_installed_0810_binary_when_present() {
+        let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame");
+        let Ok(blob) = std::fs::read(&path) else {
+            return;
+        };
+        let Some((text_rva, text)) = crate::hunt::text_section_for_test(&blob) else {
+            return;
+        };
+        let Some((ldset_idx, latch_rva)) = find_tamper_latch(text_rva, text) else {
+            return;
+        };
+        if latch_rva != TAMPER_LATCH_RVA_0810 {
+            return;
+        }
+        // Verify the dynamic instruction decoder independently matches `plan_0810()`
+        // even when given an unknown build string (so `for_build` fallback is not used).
+        let support = analyze_mach_o(
+            "unlisted_0810_build",
+            text_rva,
+            text,
+            [6208, 4488, 4480, 9688],
+        );
+        let decoded = support
+            .reseal_plan()
+            .expect("dynamically decode 0.8.10 guard");
+        let preset = plan_0810();
+        assert_eq!(decoded.tamper_latch_rva, preset.tamper_latch_rva);
+        assert_eq!(decoded.seal_rva, preset.seal_rva);
+        assert_eq!(decoded.seal_return_rva, preset.seal_return_rva);
+        assert_eq!(decoded.session_guard_offset, preset.session_guard_offset);
+        assert_eq!(decoded.session_run_offset, preset.session_run_offset);
+        assert_eq!(decoded.session_mode, preset.session_mode);
+        assert_eq!(decoded.twin_armed_offset, preset.twin_armed_offset);
+        assert_eq!(decoded.twin_vec_offset, preset.twin_vec_offset);
+        assert_eq!(decoded.twin_mirror_offset, preset.twin_mirror_offset);
+        assert_eq!(decoded.twin_selected_offset, preset.twin_selected_offset);
+        assert_eq!(
+            decoded.player_identity_offset,
+            preset.player_identity_offset
+        );
+        let _ = ldset_idx;
     }
 }

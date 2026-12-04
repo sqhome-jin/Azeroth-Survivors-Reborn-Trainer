@@ -28,6 +28,7 @@ struct Plan {
     name: usize,
     stats: usize,
     guards: Vec<Guard>,
+    guard: integrity::GuardSupport,
 }
 
 #[derive(Debug)]
@@ -103,6 +104,13 @@ pub struct PlanSummary {
     pub name: usize,
     pub stats: usize,
     pub guards: usize,
+    pub reseal: bool,
+    pub tamper_latch_rva: Option<usize>,
+}
+
+#[cfg(test)]
+pub(crate) fn text_section_for_test(blob: &[u8]) -> Option<(usize, &[u8])> {
+    arm64::text_section(blob)
 }
 
 /// Offline analysis of a game image for diagnostics and smoke tools.
@@ -114,6 +122,8 @@ pub fn analyze_image(blob: &[u8]) -> io::Result<PlanSummary> {
         name: plan.name,
         stats: plan.stats,
         guards: plan.guards.len(),
+        reseal: plan.guard.reseal_plan().is_some(),
+        tamper_latch_rva: plan.guard.tamper_latch_rva(),
     })
 }
 
@@ -125,6 +135,9 @@ fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
             "Expected a macOS arm64 Mach-O game image.",
         ));
     };
+    let (text_rva, text) = arm64::text_section(blob).ok_or_else(|| {
+        io::Error::other("Expected a macOS arm64 game image with one code section.")
+    })?;
     let Candidates {
         arrays,
         checks,
@@ -150,18 +163,33 @@ fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
             "Player identity unavailable. The character routines did not identify one field.",
         ));
     };
-    let guards = primary
+    let mut guards: Vec<Guard> = primary
         .into_iter()
         .chain(check.iter().cloned())
         .chain(drop.iter().cloned())
         .collect();
     let digest = format!("{:x}", Sha256::digest(blob));
+    let build: String = digest[..12].into();
+    let guard = integrity::analyze_mach_o(&build, text_rva, text, array);
+    if let Some(guard_plan) = guard.reseal_plan() {
+        if let Some(off) = guard_plan.seal_rva.checked_sub(text_rva)
+            && let Some(bytes) = text.get(off..off + 16)
+        {
+            guards.push((guard_plan.seal_rva, bytes.to_vec()));
+        }
+        if let Some(off) = guard_plan.seal_return_rva.checked_sub(text_rva)
+            && let Some(bytes) = text.get(off..off + 4)
+        {
+            guards.push((guard_plan.seal_return_rva, bytes.to_vec()));
+        }
+    }
     Ok(Plan {
-        build: digest[..12].into(),
+        build,
         array,
         name: *name,
         stats,
         guards,
+        guard,
     })
 }
 
@@ -293,48 +321,69 @@ fn health_at(raw: &[u8], current: usize, maximum: usize) -> Option<[usize; 2]> {
         .then_some([current_health, max_health])
 }
 
-fn discover_health(raw: &[u8]) -> Option<[usize; 2]> {
+fn discover_health(raw: &[u8], identity_offset: Option<usize>) -> Option<[usize; 2]> {
     let mut best: Option<[usize; 2]> = None;
-    let mut consider = |health: [usize; 2]| {
-        let replace = match best {
+    fn consider(best: &mut Option<[usize; 2]>, health: [usize; 2]) {
+        let replace = match *best {
             None => true,
             // Prefer real hit-point ranges over tiny sentinel-looking pairs.
             Some(current) => health[1] > current[1],
         };
         if replace {
-            best = Some(health);
+            *best = Some(health);
         }
+    }
+    let overlaps_identity = |current: usize, maximum: usize| {
+        identity_offset.is_some_and(|id| current == id || maximum == id)
     };
     for (current, maximum) in [
+        // 0.8.10 Decimal.lo mantissa slots (`health` at 0xf8+8, `max_health` at 0x108+8).
+        (0x100, 0x110),
+        // 0.8.5 Decimal.lo mantissa slots (`health` at 0x110+8, `max_health` at 0x120+8).
+        (0x118, 0x128),
         (HEALTH_OFFSET_V085, MAX_HEALTH_OFFSET_V085),
         (HEALTH_OFFSET, MAX_HEALTH_OFFSET),
     ] {
-        if let Some(health) = health_at(raw, current, maximum) {
-            consider(health);
+        if !overlaps_identity(current, maximum)
+            && let Some(health) = health_at(raw, current, maximum)
+        {
+            consider(&mut best, health);
         }
     }
-    for offset in (0x80..0x180).step_by(8) {
-        if matches!(offset, HEALTH_OFFSET | HEALTH_OFFSET_V085) {
-            continue;
-        }
-        if let Some(health) = health_at(raw, offset, offset + 8) {
-            consider(health);
+    if best.is_none() {
+        for offset in (0x80..0x180).step_by(8) {
+            if matches!(offset, HEALTH_OFFSET | HEALTH_OFFSET_V085)
+                || overlaps_identity(offset, offset + 8)
+            {
+                continue;
+            }
+            if let Some(health) = health_at(raw, offset, offset + 8) {
+                consider(&mut best, health);
+            }
         }
     }
     best.filter(|health| health[1] >= 10 || health[0] > 0)
         .or(best)
 }
 
-fn discover_identity(raw: &[u8]) -> Option<(usize, usize)> {
+fn discover_identity(raw: &[u8], preferred_offset: Option<usize>) -> Option<(usize, usize)> {
+    if let Some(offset) = preferred_offset
+        && let Some(identity) = machine_word(raw, offset).filter(|value| *value != 0)
+    {
+        return Some((offset, identity));
+    }
     for offset in [
-        IDENTITY_OFFSET_V085,
         IDENTITY_OFFSET,
+        IDENTITY_OFFSET_V085,
         0xE0,
         0xE8,
         0x100,
         0x110,
         0x118,
     ] {
+        if Some(offset) == preferred_offset {
+            continue;
+        }
         if let Some(identity) = machine_word(raw, offset).filter(|value| *value != 0) {
             return Some((offset, identity));
         }
@@ -420,10 +469,14 @@ fn snapshot(
         return Err(RejectReason::BadName);
     }
     let name = name.to_owned();
-    let Some((identity_offset, identity)) = discover_identity(&raw) else {
+    let preferred_identity = plan
+        .guard
+        .reseal_plan()
+        .and_then(|guard| guard.player_identity_offset);
+    let Some((identity_offset, identity)) = discover_identity(&raw, preferred_identity) else {
         return Err(RejectReason::BadIdentity);
     };
-    let Some(health_candidate) = discover_health(&raw) else {
+    let Some(health_candidate) = discover_health(&raw, Some(identity_offset)) else {
         return Err(RejectReason::BadHealth);
     };
     let mut observed_header = [0; 24];
@@ -497,9 +550,10 @@ fn try_candidate(
     }
     match snapshot(reader, plan, game, header) {
         Ok((address, character)) => {
-            if plan.build == integrity::BUILD_085
-                && !integrity::verify_live_run_085(
+            if let Some(guard_plan) = plan.guard.reseal_plan()
+                && !integrity::verify_live_run(
                     reader,
+                    guard_plan,
                     game,
                     address,
                     character.count,
@@ -527,7 +581,8 @@ fn try_candidate(
                 ),
             );
             if let Some((existing_hero, existing)) = found.iter().next() {
-                let same = existing.name == character.name
+                let same = *existing_hero == address
+                    && existing.name == character.name
                     && existing.identity == character.identity
                     && existing.index == character.index;
                 if same {
@@ -593,10 +648,11 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
     event(
         "hunt.plan_ready",
         format_args!(
-            "game_pid={} build={} guards={} elapsed_ms={}",
+            "game_pid={} build={} guards={} reseal={} elapsed_ms={}",
             session.pid,
             plan.build,
             plan.guards.len(),
+            plan.guard.reseal_plan().is_some(),
             started.elapsed().as_millis()
         ),
     );
@@ -872,11 +928,11 @@ impl VerifiedStats {
                 && character.name == self.name
                 && character.count == self.count
                 && character.index == self.index
-        }) || (self.plan.build == integrity::BUILD_085
-            && !integrity::verify_live_run_085(
-                reader, self.game, self.hero, self.count, self.index,
-            ))
-        {
+        }) || self.plan.guard.reseal_plan().is_some_and(|guard_plan| {
+            !integrity::verify_live_run(
+                reader, guard_plan, self.game, self.hero, self.count, self.index,
+            )
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Selected character changed. Click Find again.",
@@ -914,12 +970,15 @@ fn freeze_for_reseal<'a>(
     session: &Session,
     reader: &'a Reader,
     base: usize,
+    guard_plan: &integrity::IntegrityPlan,
     cancel: &AtomicBool,
 ) -> io::Result<FrozenThreads<'a>> {
     for _ in 0..32 {
         cancelled(cancel)?;
         let frozen = FrozenThreads::acquire(session, reader)?;
-        if !frozen.any_pc(|pc| integrity::pc_in_guard_critical_section_085(base, pc)) {
+        if !frozen.any_execution_addr(|addr| {
+            integrity::addr_in_guard_critical_section(guard_plan, base, addr)
+        }) {
             return Ok(frozen);
         }
         drop(frozen);
@@ -930,25 +989,38 @@ fn freeze_for_reseal<'a>(
     ))
 }
 
-fn reseal_guard(reader: &Reader, base: usize, proof: &VerifiedStats) -> io::Result<()> {
+fn reseal_guard(
+    reader: &Reader,
+    base: usize,
+    guard_plan: &integrity::IntegrityPlan,
+    proof: &VerifiedStats,
+) -> io::Result<()> {
     let run = proof.game;
-    if !integrity::verify_live_run_085(reader, run, proof.hero, proof.count, proof.index) {
+    if !integrity::verify_live_run(
+        reader,
+        guard_plan,
+        run,
+        proof.hero,
+        proof.count,
+        proof.index,
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Selected character changed. Click Find again.",
         ));
     }
     let container = run
-        .checked_sub(integrity::RUN_OFFSET_085)
+        .checked_sub(guard_plan.session_run_offset)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Run address."))?;
-    let mut mode_a = [0u8; 8];
+    let mode_a_disabled =
+        integrity::read_session_mode_disabled(reader, container, guard_plan.session_mode)?;
     let mut mode_b = [0u8; 8];
-    reader.read(container + integrity::SEAL_MODE_A_OFFSET_085, &mut mode_a)?;
     reader.read(run, &mut mode_b)?;
     let request = integrity::seal_request(
+        guard_plan,
         base,
         run,
-        u64::from_le_bytes(mode_a),
+        mode_a_disabled,
         u64::from_le_bytes(mode_b),
     )
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Run address."))?;
@@ -981,6 +1053,12 @@ pub fn apply_stats(
     cancelled(cancel)?;
     let reader = Reader::open(&proof.session)?;
     let base = reader.module_base(&proof.session)?;
+    if let integrity::GuardSupport::UnsupportedLatch { .. } = &proof.plan.guard {
+        return Err(io::Error::other(format!(
+            "Build {} has an unverified integrity guard; refusing unsealed stat write to protect run rewards.",
+            proof.plan.build
+        )));
+    }
     let groups = stat_fields::groups(&reader, base, profile);
     if !groups
         .fields(profile)
@@ -1006,12 +1084,13 @@ pub fn apply_stats(
         }
     }
     let mut writer = None;
-    let reseal = proof.plan.build == integrity::BUILD_085;
-    let frozen = reseal
-        .then(|| freeze_for_reseal(&proof.session, &reader, base, cancel))
+    let guard_plan = proof.plan.guard.reseal_plan();
+    let reseal = guard_plan.is_some();
+    let frozen = guard_plan
+        .map(|gp| freeze_for_reseal(&proof.session, &reader, base, gp, cancel))
         .transpose()?;
-    let integrity_before = reseal
-        .then(|| integrity::read_for_build(&reader, base, &proof.plan.build))
+    let integrity_before = guard_plan
+        .map(|gp| integrity::read_latch(&reader, base, &proof.plan.build, gp.tamper_latch_rva))
         .transpose()?;
     if integrity_before
         .as_ref()
@@ -1109,9 +1188,9 @@ pub fn apply_stats(
         outcome.values.insert(field.key, field.display(after));
         outcome.applied.insert(field.key);
     }
-    if reseal
+    if let Some(gp) = guard_plan
         && !restores.is_empty()
-        && let Err(error) = reseal_guard(&reader, base, proof)
+        && let Err(error) = reseal_guard(&reader, base, gp, proof)
     {
         for (address, bytes) in restores.iter().rev() {
             let _ = reader.write_value(*address, bytes);
@@ -1119,11 +1198,15 @@ pub fn apply_stats(
         return Err(error);
     }
     drop(frozen);
-    if let Some(before) = integrity_before.filter(|_| !outcome.applied.is_empty()) {
-        outcome.integrity = Some(integrity::observe(
+    if let (Some(gp), Some(before)) = (
+        guard_plan,
+        integrity_before.filter(|_| !outcome.applied.is_empty()),
+    ) {
+        outcome.integrity = Some(integrity::observe_latch(
             &proof.session,
             base,
             &proof.plan.build,
+            gp.tamper_latch_rva,
             before,
             cancel,
         )?);
@@ -1157,6 +1240,7 @@ mod tests {
             name: 4880,
             stats: 6520,
             guards: vec![],
+            guard: integrity::GuardSupport::Absent,
         };
         assert_eq!(stat_profile(&plan), Some(stat_fields::Profile::Original));
         plan.stats += 4;
@@ -1187,10 +1271,32 @@ mod tests {
         raw[MAX_HEALTH_OFFSET_V085..MAX_HEALTH_OFFSET_V085 + 8]
             .copy_from_slice(&1000u64.to_le_bytes());
         assert_eq!(
-            discover_identity(&raw),
+            discover_identity(&raw, Some(IDENTITY_OFFSET_V085)),
             Some((IDENTITY_OFFSET_V085, 0x1234_5678_9abc_def0))
         );
-        assert_eq!(discover_health(&raw), Some([750, 1000]));
+        assert_eq!(
+            discover_health(&raw, Some(IDENTITY_OFFSET_V085)),
+            Some([750, 1000])
+        );
+    }
+
+    #[test]
+    fn prefers_0810_identity_slot_over_decimal_max_health_flags() {
+        let mut raw = vec![0u8; 0x200];
+        raw[IDENTITY_OFFSET..IDENTITY_OFFSET + 8].copy_from_slice(&0x371a_37e5u64.to_le_bytes());
+        // Nonzero Decimal scale flags in `max_health` at `0x108` must not shadow `0xf0`.
+        raw[IDENTITY_OFFSET_V085..IDENTITY_OFFSET_V085 + 8]
+            .copy_from_slice(&0x0002_0000u64.to_le_bytes());
+        raw[0x100..0x108].copy_from_slice(&350u64.to_le_bytes());
+        raw[0x110..0x118].copy_from_slice(&350u64.to_le_bytes());
+        assert_eq!(
+            discover_identity(&raw, Some(IDENTITY_OFFSET)),
+            Some((IDENTITY_OFFSET, 0x371a_37e5))
+        );
+        assert_eq!(
+            discover_health(&raw, Some(IDENTITY_OFFSET)),
+            Some([350, 350])
+        );
     }
 
     #[test]
@@ -1199,5 +1305,183 @@ mod tests {
         assert!(!combat_stats_plausible(&raw, 7408));
         raw[7408 + 8..7408 + 12].copy_from_slice(&25u32.to_le_bytes());
         assert!(combat_stats_plausible(&raw, 7408));
+    }
+
+    #[test]
+    fn reproduces_0810_five_stack_candidates_selecting_only_live_run() {
+        let session = crate::process::current_session_for_test();
+        let reader = Reader::open(&session).unwrap();
+        let name_bytes = b"Squeancy";
+        let name_ptr = name_bytes.as_ptr() as usize;
+
+        let make_player = |identity: u64| {
+            let mut raw = vec![0u8; 9688];
+            raw[0xf0..0xf8].copy_from_slice(&identity.to_le_bytes());
+            raw[0x100..0x108].copy_from_slice(&350u64.to_le_bytes());
+            raw[0x110..0x118].copy_from_slice(&350u64.to_le_bytes());
+            raw[7712..7720].copy_from_slice(&8usize.to_le_bytes());
+            raw[7720..7728].copy_from_slice(&name_ptr.to_le_bytes());
+            raw[7728..7736].copy_from_slice(&name_bytes.len().to_le_bytes());
+            raw[9400 + 8..9400 + 12].copy_from_slice(&25u32.to_le_bytes());
+            raw
+        };
+        let live_player = make_player(0x371a_37e5);
+        let twin_player = make_player(0x371a_37e5);
+        let hero_addr = live_player.as_ptr() as usize;
+        let twin_addr = twin_player.as_ptr() as usize;
+
+        // Arena modeling lower stale stack frames + Session (Run at +0x90, Guard at +0x5600).
+        let mut arena = vec![0u8; 0x20000];
+        let base_addr = arena.as_ptr() as usize;
+        let write_u64 = |buf: &mut [u8], off: usize, val: u64| {
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let write_vec = |buf: &mut [u8], off: usize, cap: usize, ptr: usize, len: usize| {
+            write_u64(buf, off, cap as u64);
+            write_u64(buf, off + 8, ptr as u64);
+            write_u64(buf, off + 16, len as u64);
+        };
+
+        // Two stale stack copies of Run before Session, matching 0x174741e90 and 0x174743790.
+        let stale1_off = 0x1000usize;
+        let stale2_off = 0x2900usize;
+        for off in [stale1_off, stale2_off] {
+            write_u64(&mut arena, off, 1); // mode_b = 1
+            write_vec(&mut arena, off + 4472, 4, hero_addr, 1);
+            write_u64(&mut arena, off + 6208, 0);
+        }
+
+        // Live Session at 0x10000: mode_a = (1, 0), Run at +0x90, Guard at +0x5600.
+        let session_off = 0x10000usize;
+        write_u64(&mut arena, session_off, 1);
+        write_u64(&mut arena, session_off + 8, 0);
+        let live_run_off = session_off + 0x90;
+        write_u64(&mut arena, live_run_off, 1); // mode_b = 1
+        write_vec(&mut arena, live_run_off + 4472, 4, hero_addr, 1);
+        write_u64(&mut arena, live_run_off + 6208, 0);
+
+        let guard_off = session_off + 0x5600;
+        write_u64(&mut arena, guard_off, 1); // armed = 1
+        write_u64(&mut arena, guard_off + 0x90, 1); // twin_armed = 1
+        write_vec(&mut arena, guard_off + 0xa0, 4, twin_addr, 1); // twin_vec
+        write_vec(&mut arena, guard_off + 0x1230, 4, twin_addr, 1); // twin_mirror
+        write_u64(&mut arena, guard_off + 0x18f8, 0); // twin_selected
+
+        let fake_twin_vec_off = (guard_off + 0xa0) - 4472;
+        let fake_twin_mirror_off = (guard_off + 0x1230) - 4472;
+
+        let plan = Plan {
+            build: integrity::BUILD_0810.into(),
+            array: [6208, 4488, 4480, 9688],
+            name: 7712,
+            stats: 9400,
+            guards: vec![],
+            guard: integrity::for_build(integrity::BUILD_0810),
+        };
+
+        let mut seen = BTreeSet::new();
+        let mut found = BTreeMap::new();
+        let mut rejects = RejectCounts::default();
+        for cand_off in [
+            stale1_off,
+            stale2_off,
+            live_run_off,
+            fake_twin_vec_off,
+            fake_twin_mirror_off,
+        ] {
+            let header = &arena[cand_off + 4472..cand_off + 4472 + 24];
+            try_candidate(
+                &reader,
+                &plan,
+                &session,
+                base_addr + cand_off,
+                header,
+                &mut seen,
+                &mut found,
+                &mut rejects,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(found.len(), 1);
+        let (&selected_hero, selected_char) = found.iter().next().unwrap();
+        assert_eq!(selected_hero, hero_addr);
+        assert_eq!(
+            selected_char.game,
+            base_addr + live_run_off,
+            "must select live Run at Session + 0x90 rather than a stale stack Run copy"
+        );
+        assert_eq!(selected_char.health_candidate, [350, 350]);
+    }
+
+    #[test]
+    fn rejects_distinct_hero_allocations_when_unguarded() {
+        let session = crate::process::current_session_for_test();
+        let reader = Reader::open(&session).unwrap();
+        let name_bytes = b"Squeancy";
+        let name_ptr = name_bytes.as_ptr() as usize;
+
+        let make_player = || {
+            let mut raw = vec![0u8; 9688];
+            raw[0xf0..0xf8].copy_from_slice(&0x371a_37e5u64.to_le_bytes());
+            raw[0x100..0x108].copy_from_slice(&350u64.to_le_bytes());
+            raw[0x110..0x118].copy_from_slice(&350u64.to_le_bytes());
+            raw[7712..7720].copy_from_slice(&8usize.to_le_bytes());
+            raw[7720..7728].copy_from_slice(&name_ptr.to_le_bytes());
+            raw[7728..7736].copy_from_slice(&name_bytes.len().to_le_bytes());
+            raw[9400 + 8..9400 + 12].copy_from_slice(&25u32.to_le_bytes());
+            raw
+        };
+        let player_a = make_player();
+        let player_b = make_player();
+
+        let mut arena = vec![0u8; 0x8000];
+        let base_addr = arena.as_ptr() as usize;
+        for (off, ptr) in [
+            (0x1000usize, player_a.as_ptr() as usize),
+            (0x4000usize, player_b.as_ptr() as usize),
+        ] {
+            arena[off + 4472..off + 4480].copy_from_slice(&4u64.to_le_bytes());
+            arena[off + 4480..off + 4488].copy_from_slice(&(ptr as u64).to_le_bytes());
+            arena[off + 4488..off + 4496].copy_from_slice(&1u64.to_le_bytes());
+        }
+
+        let plan = Plan {
+            build: "legacy_unguarded".into(),
+            array: [6208, 4488, 4480, 9688],
+            name: 7712,
+            stats: 9400,
+            guards: vec![],
+            guard: integrity::GuardSupport::Absent,
+        };
+        let mut seen = BTreeSet::new();
+        let mut found = BTreeMap::new();
+        let mut rejects = RejectCounts::default();
+        try_candidate(
+            &reader,
+            &plan,
+            &session,
+            base_addr + 0x1000,
+            &arena[0x1000 + 4472..0x1000 + 4472 + 24],
+            &mut seen,
+            &mut found,
+            &mut rejects,
+        )
+        .unwrap();
+        let err = try_candidate(
+            &reader,
+            &plan,
+            &session,
+            base_addr + 0x4000,
+            &arena[0x4000 + 4472..0x4000 + 4472 + 24],
+            &mut seen,
+            &mut found,
+            &mut rejects,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Multiple live character allocations matched")
+        );
     }
 }

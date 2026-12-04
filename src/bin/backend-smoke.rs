@@ -33,8 +33,14 @@ fn main() {
             let blob = std::fs::read(&path).expect("read game image");
             let plan = reborn_trainer::analyze_image(&blob).expect("analyze game image");
             println!(
-                "build={} array={:?} name={} stats={} guards={}",
-                plan.build, plan.array, plan.name, plan.stats, plan.guards
+                "build={} array={:?} name={} stats={} guards={} reseal={} latch={:?}",
+                plan.build,
+                plan.array,
+                plan.name,
+                plan.stats,
+                plan.guards,
+                plan.reseal,
+                plan.tamper_latch_rva.map(|rva| format!("{rva:#x}"))
             );
         }
         "--reseal-once" => {

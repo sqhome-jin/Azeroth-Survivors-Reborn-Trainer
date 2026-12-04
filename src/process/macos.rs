@@ -233,6 +233,11 @@ fn identity(pid: u32) -> io::Result<Session> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn current_session_for_test() -> Session {
+    identity(std::process::id()).expect("current process session")
+}
+
 fn process_name(info: &libc::proc_bsdinfo) -> String {
     let bytes: Vec<u8> = info
         .pbi_name
@@ -718,7 +723,7 @@ impl<'a> FrozenThreads<'a> {
         })
     }
 
-    pub fn any_pc(&self, predicate: impl Fn(usize) -> bool) -> bool {
+    pub fn any_execution_addr(&self, predicate: impl Fn(usize) -> bool) -> bool {
         for &thread in &self.threads {
             let mut state = arm_thread_state64_t::new();
             let mut count = arm_thread_state64_t::count();
@@ -730,7 +735,9 @@ impl<'a> FrozenThreads<'a> {
                     &mut count,
                 )
             };
-            if code == KERN_SUCCESS && predicate(state.__pc as usize) {
+            if code == KERN_SUCCESS
+                && (predicate(state.__pc as usize) || predicate(state.__lr as usize))
+            {
                 return true;
             }
         }

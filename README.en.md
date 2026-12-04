@@ -11,7 +11,7 @@ Find your character, read current combat stats, and apply individual targets.
 
 ## Interface
 
-The current release is **1.1.9**. The Stats page chooses values and targets. The Game page confirms the executable and process.
+The current release is **1.2.0**. The Stats page chooses values and targets. The Game page confirms the executable and process.
 
 ![Stats page: enable stats and set targets](docs/screenshots/stats-en.png)
 
@@ -22,6 +22,8 @@ The current release is **1.1.9**. The Stats page chooses values and targets. The
 The trainer supports [Azeroth Survivors: Reborn](https://azreborn.com/) **0.8.10**.
 
 **Find** analyses the game executable and locates the character and combat-stat block in memory. The combat stats below sit inside that block, so a small game update usually does not need hand-entered offsets.
+
+Version 1.2.0 adds full integrity-guard support for 0.8.10: Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first.
 
 ## Stats you can change
 
@@ -50,6 +52,8 @@ Cooldown reduction, Echo chance, current health, maximum health, run gold, and r
 3. Choose the stats to enable and set their targets.
 4. Start a run and click **Find**. The trainer discovers the character in memory and applies each enabled target once after verifying the selected character and stat mapping.
 5. Use **Apply** to set the selected stat again, or **Read** to refresh values without writing.
+
+If the game reports that another program modified its memory, fully quit and restart the game before opening the trainer and starting a new run. Do not keep applying stats to an already-marked process.
 
 ## Troubleshooting
 

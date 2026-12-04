@@ -1,3 +1,11 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.2.0
+
+- Add verified integrity-guard support for game 0.8.10.
+- Select the live run instead of stale stack frames or Guard shadow copies.
+- Reseal stat writes through the game's own guard while game threads are paused.
+- Refuse writes when the process is already marked, protecting reward settlement.
+- Detect the 0.8.10 `event_currency` reward-blocking field and fail closed when an integrity guard cannot be verified.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.1.9
 
 - On game 0.8.5, Apply pauses the game threads, writes the verified stats, and reseals them with the game's own guard before those threads resume.
