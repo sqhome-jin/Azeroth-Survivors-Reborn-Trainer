@@ -9,6 +9,40 @@ Find your character, read current combat stats, and apply individual targets.
 | --- | --- |
 | macOS Apple Silicon | [Latest release](https://github.com/sqhome-jin/Azeroth-Survivors-Reborn-Trainer/releases/latest) |
 
+## Interface
+
+The current release is **1.1.9**. The Stats page chooses values and targets. The Game page confirms the executable and process.
+
+![Stats page: enable stats and set targets](docs/screenshots/stats-en.png)
+
+![Game page: locate the executable and see the process](docs/screenshots/game-en.png)
+
+## Supported game version
+
+The trainer supports [Azeroth Survivors: Reborn](https://azreborn.com/) **0.8.10**.
+
+**Find** analyses the game executable and locates the character and combat-stat block in memory. The combat stats below sit inside that block, so a small game update usually does not need hand-entered offsets.
+
+## Stats you can change
+
+On 0.8.10 the trainer can read and write:
+
+| Stat | Range |
+| --- | --- |
+| Damage bonus | 0–9999% |
+| Critical strike | 8–100% |
+| Critical damage | 50–10049% |
+| Movement speed bonus | 0–200% |
+| Damage reduction | 0–60% |
+| Regeneration bonus | 0–9999 |
+| Pickup range bonus | 0–9999% |
+| Gold find bonus | 0–9999% |
+| Area of effect | 0–1000% |
+| Extra targets | 0–32 |
+| Luck bonus | 0–9999% |
+
+Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on 0.8.10 they show as unavailable. On a verified build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
+
 ## Use the trainer
 
 1. Download `Azeroth.Survivor.Reborn.Trainer.macos-arm64.zip`, extract it, and move **Azeroth Survivor Reborn Trainer.app** to Applications.
@@ -16,17 +50,6 @@ Find your character, read current combat stats, and apply individual targets.
 3. Choose the stats to enable and set their targets.
 4. Start a run and click **Find**. The trainer discovers the character in memory and applies each enabled target once after verifying the selected character and stat mapping.
 5. Use **Apply** to set the selected stat again, or **Read** to refresh values without writing.
-
-## Game updates and stat discovery
-
-**Find** looks for your character in memory and finds the stat block by analysing
-the game executable. The combat stats (Damage, Crit, Crit Damage, Speed, Armor,
-Regen, Pickup, Gold Bonus, Area, Targets, Luck) are placed inside that block, so a
-new game build does not need hand-entered offsets for them. Health, Run Gold,
-Rerolls, Cooldown reduction, and Echo need a verified mapping for each build and
-may be unavailable.
-
-Current health follows verified maximum health. Echo requires the active Echo effect.
 
 ## Troubleshooting
 
