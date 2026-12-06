@@ -11,7 +11,7 @@ Find your character, read current combat stats, and apply individual targets.
 
 ## Interface
 
-The current release is **1.2.0**. The Stats page chooses values and targets. The Game page confirms the executable and process.
+The current release is **1.2.1**. The Stats page chooses values and targets. The Game page confirms the executable and process.
 
 ![Stats page: enable stats and set targets](docs/screenshots/stats-en.png)
 
@@ -19,15 +19,15 @@ The current release is **1.2.0**. The Stats page chooses values and targets. The
 
 ## Supported game version
 
-The trainer supports [Azeroth Survivors: Reborn](https://azreborn.com/) **0.8.10**.
+The trainer supports [Azeroth Survivors: Reborn](https://azreborn.com/) **0.8.13**.
 
 **Find** analyses the game executable and locates the character and combat-stat block in memory. The combat stats below sit inside that block, so a small game update usually does not need hand-entered offsets.
 
-Version 1.2.0 adds full integrity-guard support for 0.8.10: Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first.
+Version 1.2.1 keeps integrity-guard support on 0.8.13: Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first.
 
 ## Stats you can change
 
-On 0.8.10 the trainer can read and write:
+On 0.8.13 the trainer can read and write:
 
 | Stat | Range |
 | --- | --- |
@@ -43,7 +43,7 @@ On 0.8.10 the trainer can read and write:
 | Extra targets | 0–32 |
 | Luck bonus | 0–9999% |
 
-Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on 0.8.10 they show as unavailable. On a verified build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
+Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on 0.8.13 they show as unavailable. On a verified build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
 
 ## Use the trainer
 

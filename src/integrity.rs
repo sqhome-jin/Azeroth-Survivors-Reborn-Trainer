@@ -11,6 +11,7 @@ use serde::Serialize;
 
 pub const BUILD_085: &str = "9bef919bebf6";
 pub const BUILD_0810: &str = "ac671fe5e171";
+pub const BUILD_0813: &str = "bb5a192735b3";
 
 const TAMPER_LATCH_RVA_085: usize = 0x0b5a_223c;
 pub const GUARD_OFFSET_085: usize = 0x30;
@@ -25,6 +26,12 @@ pub const SEAL_RVA_0810: usize = 0x0680_28dc;
 pub const SEAL_RETURN_RVA_0810: usize = 0x0680_29d4;
 pub const RUN_OFFSET_0810: usize = 0x90;
 
+const TAMPER_LATCH_RVA_0813: usize = 0x0b05_e7cc;
+pub const GUARD_OFFSET_0813: usize = 0x59c0;
+pub const SEAL_RVA_0813: usize = 0x0676_f054;
+pub const SEAL_RETURN_RVA_0813: usize = 0x0676_f150;
+pub const RUN_OFFSET_0813: usize = 0x228;
+
 pub const SEAL_DISABLED_MODE: u64 = 2;
 pub const SEAL_RETURN_INSTRUCTION: u32 = 0xd65f_03c0;
 
@@ -37,6 +44,11 @@ const GUARD_TWIN_ARMED_OFFSET_0810: usize = 0x90;
 const GUARD_TWIN_VEC_OFFSET_0810: usize = 0xa0;
 const GUARD_TWIN_MIRROR_OFFSET_0810: usize = 0x1230;
 const GUARD_TWIN_SELECTED_OFFSET_0810: usize = 0x18f8;
+
+const GUARD_TWIN_ARMED_OFFSET_0813: usize = 0x90;
+const GUARD_TWIN_VEC_OFFSET_0813: usize = 0xa0;
+const GUARD_TWIN_MIRROR_OFFSET_0813: usize = 0x1408;
+const GUARD_TWIN_SELECTED_OFFSET_0813: usize = 0x1ad0;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const OBSERVATION_WINDOW: Duration = Duration::from_secs(3);
@@ -165,10 +177,37 @@ pub fn plan_0810() -> IntegrityPlan {
     }
 }
 
+pub fn plan_0813() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: TAMPER_LATCH_RVA_0813,
+        seal_rva: SEAL_RVA_0813,
+        seal_return_rva: SEAL_RETURN_RVA_0813,
+        session_guard_offset: GUARD_OFFSET_0813,
+        session_run_offset: RUN_OFFSET_0813,
+        session_mode: SessionMode::PairAt { offset: 0 },
+        twin_armed_offset: GUARD_TWIN_ARMED_OFFSET_0813,
+        twin_vec_offset: GUARD_TWIN_VEC_OFFSET_0813,
+        twin_mirror_offset: GUARD_TWIN_MIRROR_OFFSET_0813,
+        twin_selected_offset: GUARD_TWIN_SELECTED_OFFSET_0813,
+        player_identity_offset: Some(0xf0),
+        critical_ranges: vec![
+            0x0676_e5a4..0x0677_c808,
+            0x050c_71bc..0x050c_74bc,
+            0x060e_7aac..0x060e_7b0c,
+            0x060e_7ae0..0x060e_7b40,
+            0x0610_e16c..0x0610_e1cc,
+            0x0610_e1a0..0x0610_e200,
+            0x060e_7d6c..0x060e_7dcc,
+            0x0610_e1ec..0x0610_e24c,
+        ],
+    }
+}
+
 pub fn for_build(build: &str) -> GuardSupport {
     match build {
         BUILD_085 => GuardSupport::Reseal(plan_085()),
         BUILD_0810 => GuardSupport::Reseal(plan_0810()),
+        BUILD_0813 => GuardSupport::Reseal(plan_0813()),
         _ => GuardSupport::Absent,
     }
 }
@@ -202,6 +241,28 @@ fn word_at(text: &[u8], index: usize) -> Option<u32> {
     let offset = index.checked_mul(4)?;
     let bytes = text.get(offset..offset + 4)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// `movz wD, #imm16` with no shift.
+fn movz_unshifted(word: u32, register: u8) -> Option<usize> {
+    if word & 0xffe0_001f == 0x5280_0000 | u32::from(register) {
+        Some(((word >> 5) & 0xffff) as usize)
+    } else {
+        None
+    }
+}
+
+/// `str qt, [x19, xm]` with `LSL` and a zero shift. Returns `xm`.
+fn str_q_x19_register(word: u32) -> Option<u8> {
+    if word & 0xffe0_0c00 == 0x3ca0_0800
+        && ((word >> 5) & 31) == 19
+        && ((word >> 13) & 7) == 0b011
+        && ((word >> 12) & 1) == 0
+    {
+        Some(((word >> 16) & 31) as u8)
+    } else {
+        None
+    }
 }
 
 fn decode_bl(rva: usize, word: u32) -> Option<usize> {
@@ -409,6 +470,27 @@ fn decode_guard_from_text(
         // `str q0, [x19, #twin_mirror_offset]`.
         if w & 0xffc0_03ff == (0x3d80_0000 | (19 << 5)) {
             twin_mirror_offset = Some((((w >> 10) & 0xfff) as usize) * 16);
+        }
+        // 0.8.13: `movz wN, #twin_mirror_offset; str q0, [x19, xN]`.
+        if let Some(index_reg) = str_q_x19_register(w)
+            && index_reg != 31
+        {
+            for back in 1..=4 {
+                let Some(prev_idx) = idx.checked_sub(back) else {
+                    break;
+                };
+                if prev_idx < seal_start_idx {
+                    break;
+                }
+                let prev = word_at(text, prev_idx)?;
+                if let Some(imm) = movz_unshifted(prev, index_reg) {
+                    twin_mirror_offset = Some(imm);
+                    break;
+                }
+                if (prev & 31) as u8 == index_reg {
+                    break;
+                }
+            }
         }
         // `ldr xTmp, [x20, #selected_offset]` followed soon by `str xTmp, [x19, #twin_selected_offset]`.
         if w & 0xffc0_03e0 == (0xf940_0000 | (20 << 5))
@@ -1157,6 +1239,58 @@ mod tests {
             decoded.player_identity_offset,
             preset.player_identity_offset
         );
+        let _ = ldset_idx;
+    }
+
+    #[test]
+    fn recognizes_0813_register_offset_twin_mirror_store() {
+        // `mov w9, #0x1408; str q0, [x19, x9]` from Guard::seal in 0.8.13.
+        assert_eq!(movz_unshifted(0x5282_8109, 9), Some(0x1408));
+        assert_eq!(str_q_x19_register(0x3ca9_6a60), Some(9));
+        assert_eq!(str_q_x19_register(0x3d80_0260), None);
+    }
+
+    #[test]
+    fn dynamically_decodes_installed_0813_binary_when_present() {
+        let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame");
+        let Ok(blob) = std::fs::read(&path) else {
+            return;
+        };
+        let Some((text_rva, text)) = crate::hunt::text_section_for_test(&blob) else {
+            return;
+        };
+        let Some((ldset_idx, latch_rva)) = find_tamper_latch(text_rva, text) else {
+            return;
+        };
+        if latch_rva != TAMPER_LATCH_RVA_0813 {
+            return;
+        }
+        let support = analyze_mach_o(
+            "unlisted_0813_build",
+            text_rva,
+            text,
+            [6680, 4960, 4952, 9968],
+        );
+        let decoded = support
+            .reseal_plan()
+            .expect("dynamically decode 0.8.13 guard");
+        let preset = plan_0813();
+        assert_eq!(decoded.tamper_latch_rva, preset.tamper_latch_rva);
+        assert_eq!(decoded.seal_rva, preset.seal_rva);
+        assert_eq!(decoded.seal_return_rva, preset.seal_return_rva);
+        assert_eq!(decoded.session_guard_offset, preset.session_guard_offset);
+        assert_eq!(decoded.session_run_offset, preset.session_run_offset);
+        assert_eq!(decoded.session_mode, preset.session_mode);
+        assert_eq!(decoded.twin_armed_offset, preset.twin_armed_offset);
+        assert_eq!(decoded.twin_vec_offset, preset.twin_vec_offset);
+        assert_eq!(decoded.twin_mirror_offset, preset.twin_mirror_offset);
+        assert_eq!(decoded.twin_selected_offset, preset.twin_selected_offset);
+        assert_eq!(
+            decoded.player_identity_offset,
+            preset.player_identity_offset
+        );
+        assert_eq!(decoded.critical_ranges, preset.critical_ranges);
         let _ = ldset_idx;
     }
 }

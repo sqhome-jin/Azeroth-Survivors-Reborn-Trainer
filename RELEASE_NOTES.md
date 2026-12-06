@@ -1,3 +1,8 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.2.1
+
+- Restore Find on game 0.8.13 when the guard stores its shadow character through a register offset.
+- Keep resealing stat writes through the game's own guard, and still refuse a write when that guard cannot be verified.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.2.0
 
 - Add verified integrity-guard support for game 0.8.10.

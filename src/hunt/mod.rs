@@ -1415,6 +1415,111 @@ mod tests {
     }
 
     #[test]
+    fn reproduces_0813_five_stack_candidates_selecting_only_live_run() {
+        let session = crate::process::current_session_for_test();
+        let reader = Reader::open(&session).unwrap();
+        let name_bytes = b"Squeancy";
+        let name_ptr = name_bytes.as_ptr() as usize;
+
+        let make_player = |identity: u64| {
+            let mut raw = vec![0u8; 9968];
+            raw[0xf0..0xf8].copy_from_slice(&identity.to_le_bytes());
+            raw[0x100..0x108].copy_from_slice(&469u64.to_le_bytes());
+            raw[0x110..0x118].copy_from_slice(&469u64.to_le_bytes());
+            raw[7992..8000].copy_from_slice(&8usize.to_le_bytes());
+            raw[8000..8008].copy_from_slice(&name_ptr.to_le_bytes());
+            raw[8008..8016].copy_from_slice(&name_bytes.len().to_le_bytes());
+            raw[9680 + 8..9680 + 12].copy_from_slice(&25u32.to_le_bytes());
+            raw
+        };
+        let live_player = make_player(0x371a_37e5);
+        let twin_player = make_player(0x371a_37e5);
+        let hero_addr = live_player.as_ptr() as usize;
+        let twin_addr = twin_player.as_ptr() as usize;
+
+        // Arena modeling stale stack frames + Session (Run at +0x228, Guard at +0x59c0).
+        let mut arena = vec![0u8; 0x20000];
+        let base_addr = arena.as_ptr() as usize;
+        let write_u64 = |buf: &mut [u8], off: usize, val: u64| {
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let write_vec = |buf: &mut [u8], off: usize, cap: usize, ptr: usize, len: usize| {
+            write_u64(buf, off, cap as u64);
+            write_u64(buf, off + 8, ptr as u64);
+            write_u64(buf, off + 16, len as u64);
+        };
+
+        let stale1_off = 0x1000usize;
+        let stale2_off = 0x2900usize;
+        for off in [stale1_off, stale2_off] {
+            write_u64(&mut arena, off, 1);
+            write_vec(&mut arena, off + 4944, 4, hero_addr, 1);
+            write_u64(&mut arena, off + 6680, 0);
+        }
+
+        let session_off = 0x10000usize;
+        write_u64(&mut arena, session_off, 1);
+        write_u64(&mut arena, session_off + 8, 0);
+        let live_run_off = session_off + 0x228;
+        write_u64(&mut arena, live_run_off, 1);
+        write_vec(&mut arena, live_run_off + 4944, 4, hero_addr, 1);
+        write_u64(&mut arena, live_run_off + 6680, 0);
+
+        let guard_off = session_off + 0x59c0;
+        write_u64(&mut arena, guard_off, 1);
+        write_u64(&mut arena, guard_off + 0x90, 1);
+        write_vec(&mut arena, guard_off + 0xa0, 4, twin_addr, 1);
+        write_vec(&mut arena, guard_off + 0x1408, 4, twin_addr, 1);
+        write_u64(&mut arena, guard_off + 0x1ad0, 0);
+
+        let fake_twin_vec_off = (guard_off + 0xa0) - 4944;
+        let fake_twin_mirror_off = (guard_off + 0x1408) - 4944;
+
+        let plan = Plan {
+            build: integrity::BUILD_0813.into(),
+            array: [6680, 4960, 4952, 9968],
+            name: 7992,
+            stats: 9680,
+            guards: vec![],
+            guard: integrity::for_build(integrity::BUILD_0813),
+        };
+
+        let mut seen = BTreeSet::new();
+        let mut found = BTreeMap::new();
+        let mut rejects = RejectCounts::default();
+        for cand_off in [
+            stale1_off,
+            stale2_off,
+            live_run_off,
+            fake_twin_vec_off,
+            fake_twin_mirror_off,
+        ] {
+            let header = &arena[cand_off + 4944..cand_off + 4944 + 24];
+            try_candidate(
+                &reader,
+                &plan,
+                &session,
+                base_addr + cand_off,
+                header,
+                &mut seen,
+                &mut found,
+                &mut rejects,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(found.len(), 1);
+        let (&selected_hero, selected_char) = found.iter().next().unwrap();
+        assert_eq!(selected_hero, hero_addr);
+        assert_eq!(
+            selected_char.game,
+            base_addr + live_run_off,
+            "must select live Run at Session + 0x228 rather than a stale stack Run copy"
+        );
+        assert_eq!(selected_char.health_candidate, [469, 469]);
+    }
+
+    #[test]
     fn rejects_distinct_hero_allocations_when_unguarded() {
         let session = crate::process::current_session_for_test();
         let reader = Reader::open(&session).unwrap();
