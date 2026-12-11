@@ -68,7 +68,9 @@ final class TrainerStore: ObservableObject {
             checkForUpdates()
         } catch {
             settings = SettingsDTO(
+                targetGame: "reborn",
                 gamePath: nil,
+                gamePaths: [:],
                 language: "en",
                 appearance: "system",
                 enabledStats: ["damage", "cooldown", "area", "luck"],
@@ -103,6 +105,47 @@ final class TrainerStore: ObservableObject {
         settings.appearance = code
         persistSettings()
         applyAppearance()
+    }
+
+    func setTargetGame(_ target: String) {
+        guard settings.targetGame != target else { return }
+        if let jobId = activeJobId {
+            bridge.cancel(jobId: jobId)
+            activeJobId = nil
+        }
+        if let proofId {
+            bridge.releaseProof(proofId)
+            self.proofId = nil
+        }
+        if let currentPath = settings.gamePath, !currentPath.isEmpty {
+            settings.gamePaths[settings.targetGame] = currentPath
+        }
+        settings.targetGame = target
+        settings.gamePath = settings.gamePaths[target]
+        busyOperation = nil
+        applyAfterFind = false
+        sessions = []
+        selectedSessionId = nil
+        inaccessibleCount = 0
+        gameRunning = false
+        values = [:]
+        mappedStats = []
+        characterName = nil
+        buildId = nil
+        integrityObservation = nil
+        persistSettings()
+        if settings.gamePath == nil {
+            settings.gamePath = try? bridge.defaultGamePath()
+            if let path = settings.gamePath, !path.isEmpty {
+                settings.gamePaths[target] = path
+                persistSettings()
+            }
+        }
+        statusMessage = t(
+            "Switched target game. Start the game to find a character.",
+            "已切换目标游戏，请启动游戏以查找角色。"
+        )
+        refreshDiscovery()
     }
 
     private func applyAppearance() {

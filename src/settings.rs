@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -6,8 +7,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::process::GameTarget;
+
 const DIRECTORY: &str = "Azeroth Survivor Reborn Trainer";
 const FILE: &str = "reborn-settings.json";
+
+fn default_target_game() -> String {
+    GameTarget::Reborn.as_str().to_owned()
+}
 
 pub fn state_directory() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
@@ -23,7 +30,11 @@ pub fn state_directory() -> io::Result<PathBuf> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
+    #[serde(default = "default_target_game")]
+    pub target_game: String,
     pub game_path: Option<String>,
+    #[serde(default)]
+    pub game_paths: BTreeMap<String, String>,
     pub language: String,
     pub appearance: String,
     pub enabled_stats: Vec<String>,
@@ -91,11 +102,24 @@ impl Settings {
         self.path.as_deref()
     }
 
-    pub fn game_path(&self) -> Option<&Path> {
+    pub fn target_game(&self) -> GameTarget {
         self.fields
-            .get("game_exe")
+            .get("target_game")
             .and_then(Value::as_str)
-            .map(Path::new)
+            .map(GameTarget::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn game_path_for(&self, target: GameTarget) -> Option<&Path> {
+        let key = match target {
+            GameTarget::Reborn => "game_exe",
+            GameTarget::AzerothSurvivors => "game_exe_azeroth_survivors",
+        };
+        self.fields.get(key).and_then(Value::as_str).map(Path::new)
+    }
+
+    pub fn game_path(&self) -> Option<&Path> {
+        self.game_path_for(self.target_game())
     }
 
     pub fn stat_preferences(&self) -> Option<&Value> {
@@ -132,8 +156,19 @@ impl Settings {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let target = self.target_game();
+        let mut game_paths = BTreeMap::new();
+        for variant in [GameTarget::Reborn, GameTarget::AzerothSurvivors] {
+            if let Some(path) = self.game_path_for(variant) {
+                game_paths.insert(variant.as_str().to_owned(), path.display().to_string());
+            }
+        }
         SettingsDto {
-            game_path: self.game_path().map(|path| path.display().to_string()),
+            target_game: target.as_str().to_owned(),
+            game_path: self
+                .game_path_for(target)
+                .map(|path| path.display().to_string()),
+            game_paths,
             language: self.language().unwrap_or("en").to_owned(),
             appearance: self.appearance().unwrap_or("system").to_owned(),
             enabled_stats,
@@ -156,12 +191,36 @@ impl Settings {
         );
         stats.insert("targets".into(), Value::Object(dto.targets.clone()));
         let mut fields = self.fields.clone();
-        match &dto.game_path {
-            Some(path) => {
-                fields.insert("game_exe".into(), Value::String(path.clone()));
+        let target = GameTarget::parse(&dto.target_game);
+        fields.insert(
+            "target_game".into(),
+            Value::String(target.as_str().to_owned()),
+        );
+        for (key, field_name) in [
+            (GameTarget::Reborn.as_str(), "game_exe"),
+            (
+                GameTarget::AzerothSurvivors.as_str(),
+                "game_exe_azeroth_survivors",
+            ),
+        ] {
+            if let Some(path) = dto.game_paths.get(key) {
+                if path.is_empty() {
+                    fields.remove(field_name);
+                } else {
+                    fields.insert(field_name.into(), Value::String(path.clone()));
+                }
             }
-            None => {
-                fields.remove("game_exe");
+        }
+        let active_key = match target {
+            GameTarget::Reborn => "game_exe",
+            GameTarget::AzerothSurvivors => "game_exe_azeroth_survivors",
+        };
+        match &dto.game_path {
+            Some(path) if !path.is_empty() => {
+                fields.insert(active_key.into(), Value::String(path.clone()));
+            }
+            _ => {
+                fields.remove(active_key);
             }
         }
         fields.insert("language".into(), Value::String(dto.language.clone()));
@@ -269,6 +328,22 @@ mod tests {
         assert_eq!(written["appearance"], "dark");
         assert_eq!(written["stats"]["enabled"][0], "luck");
         assert_eq!(written["extra"], 1);
+
+        dto.target_game = GameTarget::AzerothSurvivors.as_str().into();
+        dto.game_path = Some("/Applications/AzerothSurvivors-macos/AzerothSurvivors".into());
+        settings.apply_dto(&dto).unwrap();
+        let reloaded = Settings::from_paths(current.clone(), &legacy).unwrap();
+        assert_eq!(reloaded.target_game(), GameTarget::AzerothSurvivors);
+        assert_eq!(
+            reloaded.game_path_for(GameTarget::Reborn),
+            Some(Path::new("/Game/AzerothSurvivorsGame"))
+        );
+        assert_eq!(
+            reloaded.game_path_for(GameTarget::AzerothSurvivors),
+            Some(Path::new(
+                "/Applications/AzerothSurvivors-macos/AzerothSurvivors"
+            ))
+        );
         fs::remove_file(current).unwrap();
         fs::remove_dir(folder).unwrap();
     }

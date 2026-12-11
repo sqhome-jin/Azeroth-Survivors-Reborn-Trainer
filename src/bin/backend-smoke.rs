@@ -47,7 +47,11 @@ fn main() {
             use std::sync::atomic::AtomicBool;
 
             let _backend = reborn_trainer::Backend::create();
-            let games = reborn_trainer::process::discover().expect("discover");
+            let target = args
+                .next()
+                .map(|value| reborn_trainer::process::GameTarget::parse(&value))
+                .unwrap_or_default();
+            let games = reborn_trainer::process::discover(target).expect("discover");
             let session = games
                 .select(None, None)
                 .cloned()
@@ -109,7 +113,11 @@ fn main() {
             use std::sync::atomic::AtomicBool;
 
             let _backend = reborn_trainer::Backend::create();
-            let games = reborn_trainer::process::discover().expect("discover");
+            let target = args
+                .next()
+                .map(|value| reborn_trainer::process::GameTarget::parse(&value))
+                .unwrap_or_default();
+            let games = reborn_trainer::process::discover(target).expect("discover");
             let session = games
                 .select(None, None)
                 .cloned()

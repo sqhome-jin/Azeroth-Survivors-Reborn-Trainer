@@ -106,6 +106,17 @@ struct GameView: View {
     var body: some View {
         Form {
             Section(store.t("Game", "游戏")) {
+                Picker(
+                    store.t("Target Game", "目标游戏"),
+                    selection: Binding(
+                        get: { store.settings.targetGame },
+                        set: { store.setTargetGame($0) }
+                    )
+                ) {
+                    Text("Azeroth Survivors: Reborn").tag("reborn")
+                    Text("Azeroth Survivors").tag("azeroth_survivors")
+                }
+                .pickerStyle(.segmented)
                 LabeledContent(store.t("Executable", "可执行文件")) {
                     Text(store.settings.gamePath ?? store.t("Not set", "未设置"))
                         .lineLimit(2)

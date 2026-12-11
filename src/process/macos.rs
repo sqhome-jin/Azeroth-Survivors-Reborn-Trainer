@@ -50,7 +50,7 @@ unsafe extern "C" {
     fn thread_terminate(target_act: mach_port_t) -> kern_return_t;
 }
 
-use super::{GAME_EXE, Games, Session, same_path};
+use super::{AZEROTH_SURVIVORS_EXE, GAME_EXE, GameTarget, Games, Session, same_path};
 
 const LAUNCHER: &str = "AzerothSurvivorsLauncher";
 const BUNDLE_ID: &str = "com.azreborn.survivors";
@@ -67,11 +67,16 @@ fn mach_error(code: kern_return_t, action: &str) -> io::Error {
     io::Error::other(format!("{action}: {detail} (kern_return {code})."))
 }
 
-/// Default location of the game binary installed by the official launcher.
-pub fn default_game_path() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("HOME")?)
-        .join("Library/Application Support/Azeroth Survivors")
-        .join(GAME_EXE);
+/// Default location of the selected game binary.
+pub fn default_game_path(target: GameTarget) -> Option<PathBuf> {
+    let path = match target {
+        GameTarget::Reborn => PathBuf::from(std::env::var_os("HOME")?)
+            .join("Library/Application Support/Azeroth Survivors")
+            .join(GAME_EXE),
+        GameTarget::AzerothSurvivors => {
+            PathBuf::from("/Applications/AzerothSurvivors-macos").join(AZEROTH_SURVIVORS_EXE)
+        }
+    };
     path.is_file().then_some(path)
 }
 
@@ -102,8 +107,8 @@ impl Task {
             }
             Self { port, owned: true }
         };
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         Ok(task)
     }
@@ -224,18 +229,19 @@ fn bsd_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     Ok(info)
 }
 
-fn identity(pid: u32) -> io::Result<Session> {
+fn identity(pid: u32, target: GameTarget) -> io::Result<Session> {
     let info = bsd_info(pid)?;
     Ok(Session {
         pid,
         created: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
         path: proc_path(pid)?,
+        target,
     })
 }
 
 #[cfg(test)]
 pub(crate) fn current_session_for_test() -> Session {
-    identity(std::process::id()).expect("current process session")
+    identity(std::process::id(), GameTarget::Reborn).expect("current process session")
 }
 
 fn process_name(info: &libc::proc_bsdinfo) -> String {
@@ -248,7 +254,7 @@ fn process_name(info: &libc::proc_bsdinfo) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-pub fn discover() -> io::Result<Games> {
+pub fn discover(target: GameTarget) -> io::Result<Games> {
     let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
     if needed <= 0 {
         return Err(io::Error::last_os_error());
@@ -266,12 +272,13 @@ pub fn discover() -> io::Result<Games> {
         return Err(io::Error::last_os_error());
     }
     pids.truncate(bytes as usize / std::mem::size_of::<i32>());
+    let exe_name = target.exe_name();
     let mut games = Games::default();
     for pid in pids.into_iter().filter(|&pid| pid > 0) {
         let Ok(info) = bsd_info(pid as u32) else {
             continue;
         };
-        if info.pbi_status == libc::SZOMB || process_name(&info) != GAME_EXE {
+        if info.pbi_status == libc::SZOMB || process_name(&info) != exe_name {
             continue;
         }
         match proc_path(pid as u32) {
@@ -279,6 +286,7 @@ pub fn discover() -> io::Result<Games> {
                 pid: pid as u32,
                 created: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
                 path,
+                target,
             }),
             Err(_) => games.inaccessible += 1,
         }
@@ -286,40 +294,48 @@ pub fn discover() -> io::Result<Games> {
     Ok(games)
 }
 
-/// Starts the official launcher, which updates and then starts the game.
-pub fn launch(path: &Path) -> io::Result<Session> {
+/// Starts the selected game (via official launcher for Reborn, or directly for AzerothSurvivors).
+pub fn launch(path: &Path, target: GameTarget) -> io::Result<Session> {
     let path = path.canonicalize()?;
-    if !path.is_file() || path.file_name().is_none_or(|name| name != GAME_EXE) {
+    let exe_name = target.exe_name();
+    if !path.is_file() || path.file_name().is_none_or(|name| name != exe_name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Choose the {GAME_EXE} binary."),
+            format!("Choose the {exe_name} binary."),
         ));
     }
-    if discover()?.running() {
+    if discover(target)?.running() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "Reborn is already running.",
+            format!("{} is already running.", target.display_name()),
         ));
     }
-    let launcher = path.with_file_name(LAUNCHER);
-    let mut child = if launcher.is_file() {
-        Command::new(&launcher)
+    let mut child = match target {
+        GameTarget::Reborn => {
+            let launcher = path.with_file_name(LAUNCHER);
+            if launcher.is_file() {
+                Command::new(&launcher)
+                    .current_dir(path.parent().expect("canonical executable parent"))
+                    .spawn()?
+            } else {
+                Command::new("/usr/bin/open")
+                    .arg("-b")
+                    .arg(BUNDLE_ID)
+                    .spawn()?
+            }
+        }
+        GameTarget::AzerothSurvivors => Command::new(&path)
             .current_dir(path.parent().expect("canonical executable parent"))
-            .spawn()?
-    } else {
-        Command::new("/usr/bin/open")
-            .arg("-b")
-            .arg(BUNDLE_ID)
-            .spawn()?
+            .spawn()?,
     };
-    // Reap the launcher when it exits so it never lingers as a zombie.
+    // Reap the child when it exits so it never lingers as a zombie.
     thread::spawn(move || {
         let _ = child.wait();
     });
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(500));
-        let games = discover()?;
+        let games = discover(target)?;
         if let Some(session) = games.select(Some(&path), None) {
             if !same_path(&session.path, &path) {
                 return Err(io::Error::other("The launched process identity changed."));
@@ -329,13 +345,16 @@ pub fn launch(path: &Path) -> io::Result<Session> {
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "The launcher did not start Reborn within two minutes.",
+        format!(
+            "The launcher did not start {} within two minutes.",
+            target.display_name()
+        ),
     ))
 }
 
 pub fn stop(session: &Session) -> io::Result<()> {
-    if identity(session.pid)? != *session {
-        return Err(io::Error::other("Reborn process identity changed."));
+    if identity(session.pid, session.target)? != *session {
+        return Err(io::Error::other("Game process identity changed."));
     }
     if unsafe { libc::kill(session.pid as i32, libc::SIGTERM) } != 0 {
         return Err(io::Error::last_os_error());
@@ -352,8 +371,8 @@ impl Reader {
 
     /// Address of the game's Mach-O header, which is the `__TEXT` segment start.
     pub fn module_base(&self, session: &Session) -> io::Result<usize> {
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         let mut header = [0u8; 16];
         for region in self.0.regions() {
@@ -392,6 +411,44 @@ impl Reader {
         self.0.read(address, bytes)
     }
 
+    pub fn scan_readable(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        mut visit: impl FnMut(usize, &[u8]),
+    ) -> io::Result<()> {
+        const CHUNK: usize = 1024 * 1024;
+        let regions: Vec<Range<usize>> = self
+            .0
+            .regions()
+            .filter(|region| {
+                region.readable()
+                    && region.tag != VM_MEMORY_STACK
+                    && (region.protection & VM_PROT_EXECUTE == 0)
+                    && (region.protection & mach2::vm_prot::VM_PROT_WRITE != 0)
+                    && region.range.len() <= 64 * 1024 * 1024
+            })
+            .map(|region| region.range)
+            .collect();
+        let mut buffer = vec![0u8; CHUNK];
+        for range in regions {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search stopped.",
+                ));
+            }
+            let mut cursor = range.start;
+            while cursor < range.end {
+                let len = (range.end - cursor).min(CHUNK);
+                if self.0.read(cursor, &mut buffer[..len]).is_ok() {
+                    visit(cursor, &buffer[..len]);
+                }
+                cursor += len;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn write_value(&self, address: usize, value: &[u8]) -> io::Result<()> {
         self.0.write(address, value)
     }
@@ -407,8 +464,8 @@ impl Reader {
     }
 
     pub fn stacks(&self, session: &Session) -> io::Result<Vec<Range<usize>>> {
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         let regions: Vec<_> = self
             .0
@@ -695,8 +752,8 @@ pub struct FrozenThreads<'a> {
 
 impl<'a> FrozenThreads<'a> {
     pub fn acquire(session: &Session, reader: &'a Reader) -> io::Result<Self> {
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         let mut threads = list_thread_ports(reader.0.port)?;
         let mut suspended = Vec::with_capacity(threads.len());
@@ -835,7 +892,7 @@ mod tests {
     fn writer_acquires_idle_lock_and_serializes_stat_writes() {
         use std::cell::UnsafeCell;
 
-        let session = identity(std::process::id()).unwrap();
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
         let writer = StatWriter::open(&session).unwrap();
         let competing_session = session.clone();
         assert!(
@@ -861,7 +918,7 @@ mod tests {
 
     #[test]
     fn own_module_base_is_a_mach_o_executable_and_has_stacks() {
-        let session = identity(std::process::id()).unwrap();
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
         let reader = Reader::open(&session).unwrap();
         let base = reader.module_base(&session).unwrap();
         let mut magic = [0u8; 4];
@@ -875,7 +932,7 @@ mod tests {
 
     #[test]
     fn remote_call_runs_without_suspending_the_caller() {
-        let session = identity(std::process::id()).unwrap();
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
         let reader = Reader::open(&session).unwrap();
         let mut slot = 0u64;
         reader
