@@ -1196,14 +1196,14 @@ mod tests {
             bytes
         };
         assert_eq!(
-            parse_mod_header(&header(4, 0x6000_0000_10, 2)),
-            Some((4, 0x6000_0000_10, 2))
+            parse_mod_header(&header(4, 0x0060_0000_0010, 2)),
+            Some((4, 0x0060_0000_0010, 2))
         );
         assert_eq!(parse_mod_header(&header(0, 4, 0)), Some((0, 4, 0)));
-        assert_eq!(parse_mod_header(&header(2, 0x6000_0000_10, 3)), None);
+        assert_eq!(parse_mod_header(&header(2, 0x0060_0000_0010, 3)), None);
         assert_eq!(parse_mod_header(&header(4, 0x1234, 1)), None);
         assert_eq!(
-            parse_mod_header(&header(MAX_MOD_ENTRIES + 1, 0x6000_0000_10, 0)),
+            parse_mod_header(&header(MAX_MOD_ENTRIES + 1, 0x0060_0000_0010, 0)),
             None
         );
 
