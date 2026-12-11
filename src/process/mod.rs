@@ -1,12 +1,53 @@
 //! Game process discovery, identity, and memory access for macOS.
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 mod macos;
 
 pub use macos::*;
 
 pub const GAME_EXE: &str = "AzerothSurvivorsGame";
+pub const AZEROTH_SURVIVORS_EXE: &str = "AzerothSurvivors";
 pub const PLATFORM: &str = "macOS arm64";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameTarget {
+    #[default]
+    Reborn,
+    AzerothSurvivors,
+}
+
+impl GameTarget {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "azeroth_survivors" | "azerothsurvivors" | "rogue" => Self::AzerothSurvivors,
+            _ => Self::Reborn,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reborn => "reborn",
+            Self::AzerothSurvivors => "azeroth_survivors",
+        }
+    }
+
+    pub fn exe_name(self) -> &'static str {
+        match self {
+            Self::Reborn => GAME_EXE,
+            Self::AzerothSurvivors => AZEROTH_SURVIVORS_EXE,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Reborn => "Azeroth Survivors: Reborn",
+            Self::AzerothSurvivors => "Azeroth Survivors",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Session {
@@ -14,6 +55,7 @@ pub struct Session {
     /// Process creation time in platform units; only compared for equality.
     pub created: u64,
     pub path: PathBuf,
+    pub target: GameTarget,
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +112,7 @@ mod tests {
             pid,
             created: 5,
             path: path.into(),
+            target: GameTarget::Reborn,
         }
     }
 

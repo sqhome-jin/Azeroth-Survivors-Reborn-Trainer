@@ -68,7 +68,9 @@ final class TrainerStore: ObservableObject {
             checkForUpdates()
         } catch {
             settings = SettingsDTO(
+                targetGame: "reborn",
                 gamePath: nil,
+                gamePaths: [:],
                 language: "en",
                 appearance: "system",
                 enabledStats: ["damage", "cooldown", "area", "luck"],
@@ -81,6 +83,7 @@ final class TrainerStore: ObservableObject {
     }
 
     deinit {
+        if let activeJobId { bridge.cancel(jobId: activeJobId) }
         pollTask?.cancel()
         discoverTask?.cancel()
     }
@@ -105,6 +108,47 @@ final class TrainerStore: ObservableObject {
         applyAppearance()
     }
 
+    func setTargetGame(_ target: String) {
+        guard settings.targetGame != target else { return }
+        if let jobId = activeJobId {
+            bridge.cancel(jobId: jobId)
+            activeJobId = nil
+        }
+        if let proofId {
+            bridge.releaseProof(proofId)
+            self.proofId = nil
+        }
+        if let currentPath = settings.gamePath, !currentPath.isEmpty {
+            settings.gamePaths[settings.targetGame] = currentPath
+        }
+        settings.targetGame = target
+        settings.gamePath = settings.gamePaths[target]
+        busyOperation = nil
+        applyAfterFind = false
+        sessions = []
+        selectedSessionId = nil
+        inaccessibleCount = 0
+        gameRunning = false
+        values = [:]
+        mappedStats = []
+        characterName = nil
+        buildId = nil
+        integrityObservation = nil
+        persistSettings()
+        if settings.gamePath == nil {
+            settings.gamePath = try? bridge.defaultGamePath()
+            if let path = settings.gamePath, !path.isEmpty {
+                settings.gamePaths[target] = path
+                persistSettings()
+            }
+        }
+        statusMessage = t(
+            "Switched target game. Start the game to find a character.",
+            "已切换目标游戏，请启动游戏以查找角色。"
+        )
+        refreshDiscovery()
+    }
+
     private func applyAppearance() {
         switch settings.appearance {
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
@@ -122,7 +166,7 @@ final class TrainerStore: ObservableObject {
             settings.enabledStats.removeAll { $0 == key }
         }
         persistSettings()
-        if enabled, proofId != nil, mappedStats.contains(key) {
+        if enabled, proofId != nil, mappedStats.contains(key), busyOperation == nil {
             applyCheckedTargets(keys: [key])
         }
     }
@@ -175,6 +219,7 @@ final class TrainerStore: ObservableObject {
     }
 
     func runGame() {
+        guard busyOperation == nil else { return }
         guard let path = settings.gamePath else {
             statusMessage = t("Locate the game binary first.", "请先定位游戏二进制文件。")
             return
@@ -193,6 +238,12 @@ final class TrainerStore: ObservableObject {
     func confirmStopGame() {
         confirmStop = false
         guard let sessionId = selectedSessionId else { return }
+        if let activeJobId {
+            bridge.cancel(jobId: activeJobId)
+            self.activeJobId = nil
+        }
+        busyOperation = nil
+        applyAfterFind = false
         do {
             activeJobId = try bridge.stop(sessionId: sessionId)
             busyOperation = "stop"
@@ -202,6 +253,7 @@ final class TrainerStore: ObservableObject {
     }
 
     func findStats(applyChecked: Bool) {
+        guard busyOperation == nil else { return }
         commitDraftTarget()
         guard let sessionId = selectedSessionId else {
             statusMessage = t("Start Reborn to find a character.", "请启动游戏以查找角色。")
@@ -226,6 +278,7 @@ final class TrainerStore: ObservableObject {
     }
 
     func applyCheckedTargets(keys: [String]? = nil) {
+        guard busyOperation == nil else { return }
         guard let proofId else {
             statusMessage = t("Find a character first.", "请先查找角色。")
             return
@@ -257,7 +310,7 @@ final class TrainerStore: ObservableObject {
         // No stable GitHub release yet is expected during development (404).
         do {
             let version = try bridge.version()
-            activeJobId = try bridge.updateCheck(current: version)
+            _ = try bridge.updateCheck(current: version)
         } catch {
             updateStatus = nil
         }
@@ -329,6 +382,12 @@ final class TrainerStore: ObservableObject {
     }
 
     private func clearProof() {
+        if busyOperation == "find" || busyOperation == "apply" {
+            if let activeJobId { bridge.cancel(jobId: activeJobId) }
+            activeJobId = nil
+            busyOperation = nil
+            applyAfterFind = false
+        }
         if let proofId { bridge.releaseProof(proofId) }
         proofId = nil
         values = [:]
@@ -360,10 +419,23 @@ final class TrainerStore: ObservableObject {
     }
 
     private func handle(event: BackendEvent) {
+        if event.operation != "update_check",
+           ["job_waiting", "job_completed", "job_failed", "job_cancelled"].contains(event.kind),
+           event.jobId != activeJobId
+        {
+            return
+        }
         switch event.kind {
+        case "job_waiting":
+            if event.code == "waiting_for_game" {
+                statusMessage = t(
+                    "Waiting for the game to resume; you can cancel the apply.",
+                    "等待游戏继续后应用；可取消本次操作。"
+                )
+            }
         case "job_completed":
             let operation = event.operation
-            activeJobId = nil
+            if operation != "update_check" { activeJobId = nil }
             if busyOperation == operation {
                 busyOperation = nil
             }
@@ -386,6 +458,16 @@ final class TrainerStore: ObservableObject {
                 if let outcome = try? decodePayload(ApplyOutcomeDTO.self, from: event.payload) {
                     values.merge(outcome.values) { _, new in new }
                     integrityObservation = outcome.integrity
+                    if !outcome.skipped.isEmpty {
+                        let details = outcome.skipped.sorted { $0.key < $1.key }.map { entry in
+                            let label = stats.first(where: { $0.key == entry.key })?.label ?? entry.key
+                            return "\(label): \(entry.value)"
+                        }.joined(separator: "\n")
+                        errorMessage = t(
+                            "These stats could not be applied:\n\(details)",
+                            "以下属性未能应用：\n\(details)"
+                        )
+                    }
                     if let observation = outcome.integrity,
                        !observation.newRewardBlockingFields.isEmpty
                     {
@@ -393,6 +475,8 @@ final class TrainerStore: ObservableObject {
                             "Applied, but the game marked this run as ineligible for rewards: \(observation.newRewardBlockingFields.joined(separator: ", ")).",
                             "已应用，但游戏已将本局标记为不发放奖励：\(observation.newRewardBlockingFields.joined(separator: "、"))。"
                         )
+                    } else if !outcome.skipped.isEmpty {
+                        statusMessage = t("Some stats could not be applied.", "有属性未能应用。")
                     } else {
                         statusMessage = t("Applied checked targets.", "已应用勾选目标。")
                     }
@@ -409,7 +493,7 @@ final class TrainerStore: ObservableObject {
             }
         case "job_failed", "job_cancelled":
             let operation = event.operation
-            activeJobId = nil
+            if operation != "update_check" { activeJobId = nil }
             if busyOperation == operation {
                 busyOperation = nil
             }

@@ -47,7 +47,11 @@ fn main() {
             use std::sync::atomic::AtomicBool;
 
             let _backend = reborn_trainer::Backend::create();
-            let games = reborn_trainer::process::discover().expect("discover");
+            let target = args
+                .next()
+                .map(|value| reborn_trainer::process::GameTarget::parse(&value))
+                .unwrap_or_default();
+            let games = reborn_trainer::process::discover(target).expect("discover");
             let session = games
                 .select(None, None)
                 .cloned()
@@ -105,11 +109,138 @@ fn main() {
                 }
             }
         }
+        "--rogue-probe" => {
+            use std::sync::atomic::AtomicBool;
+
+            let _backend = reborn_trainer::Backend::create();
+            let target = reborn_trainer::process::GameTarget::AzerothSurvivors;
+            let games = reborn_trainer::process::discover(target).expect("discover");
+            let session = games
+                .select(None, None)
+                .cloned()
+                .expect("no selectable game session; start a run first");
+            let stop = AtomicBool::new(false);
+            let snapshot = reborn_trainer::hunt::find(&session, &stop).expect("find");
+            let proof = snapshot.stats.as_ref().expect("no active run");
+            let keys = [
+                "damage",
+                "crit_damage",
+                "gold_bonus",
+                "luck",
+                "pickup",
+                "speed",
+            ];
+            let original = snapshot.values.clone();
+            let mut targets = reborn_trainer::hunt::Targets::new();
+            for key in keys {
+                let value = original.get(key).copied().expect("mapped stat");
+                targets.insert(key, u32::try_from(value + 25).expect("fits"));
+            }
+            let mut failed = false;
+            let outcome =
+                reborn_trainer::hunt::apply_stats(proof, &targets, &stop).expect("apply probe");
+            for key in keys {
+                let got = outcome.values.get(key).copied();
+                let want = u64::from(targets[key]);
+                let ok =
+                    outcome.applied.contains(key) && got.is_some_and(|v| v.abs_diff(want) <= 2);
+                println!(
+                    "apply {key}: {} -> {want}, read {got:?}, skipped={:?} {}",
+                    original[key],
+                    outcome.skipped.get(key),
+                    if ok { "ok" } else { "FAIL" }
+                );
+                failed |= !ok;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let again = reborn_trainer::hunt::find(&session, &stop).expect("refind");
+            for key in keys {
+                let want = u64::from(targets[key]);
+                let got = again.values.get(key).copied();
+                let ok = got.is_some_and(|v| v.abs_diff(want) <= 2);
+                println!(
+                    "after 3s {key}: want {want}, read {got:?} {}",
+                    if ok { "ok" } else { "FAIL" }
+                );
+                failed |= !ok;
+            }
+            let mut restore = reborn_trainer::hunt::Targets::new();
+            for key in keys {
+                restore.insert(key, u32::try_from(original[key]).expect("fits"));
+            }
+            let restored =
+                reborn_trainer::hunt::apply_stats(proof, &restore, &stop).expect("restore probe");
+            for key in keys {
+                let got = restored.values.get(key).copied();
+                let ok = got.is_some_and(|v| v.abs_diff(original[key]) <= 2);
+                println!(
+                    "restore {key}: want {}, read {got:?}, skipped={:?} {}",
+                    original[key],
+                    restored.skipped.get(key),
+                    if ok { "ok" } else { "FAIL" }
+                );
+                failed |= !ok;
+            }
+            println!(
+                "{}",
+                if failed {
+                    "PROBE FAILED"
+                } else {
+                    "PROBE PASSED"
+                }
+            );
+            std::process::exit(i32::from(failed));
+        }
+        "--rogue-set" => {
+            use std::sync::atomic::AtomicBool;
+
+            let _backend = reborn_trainer::Backend::create();
+            let target = reborn_trainer::process::GameTarget::AzerothSurvivors;
+            let games = reborn_trainer::process::discover(target).expect("discover");
+            let session = games.select(None, None).cloned().expect("no game session");
+            let stop = AtomicBool::new(false);
+            let snapshot = reborn_trainer::hunt::find(&session, &stop).expect("find");
+            let proof = snapshot.stats.as_ref().expect("no active run");
+            let mut targets = reborn_trainer::hunt::Targets::new();
+            for pair in args {
+                let (key, value) = pair.split_once('=').expect("key=value");
+                let key = [
+                    "damage",
+                    "crit",
+                    "crit_damage",
+                    "cooldown",
+                    "area",
+                    "targets",
+                    "echo",
+                    "max_health",
+                    "armor",
+                    "regen",
+                    "speed",
+                    "pickup",
+                    "gold_bonus",
+                    "luck",
+                ]
+                .into_iter()
+                .find(|known| *known == key)
+                .expect("known stat");
+                targets.insert(key, value.parse().expect("number"));
+            }
+            let outcome = reborn_trainer::hunt::apply_stats(proof, &targets, &stop).expect("apply");
+            println!(
+                "applied={:?} skipped={:?}",
+                outcome.applied, outcome.skipped
+            );
+            println!("values={:?}", outcome.values);
+        }
         "--find-once" => {
             use std::sync::atomic::AtomicBool;
 
             let _backend = reborn_trainer::Backend::create();
-            let games = reborn_trainer::process::discover().expect("discover");
+            let target = args
+                .next()
+                .map(|value| reborn_trainer::process::GameTarget::parse(&value))
+                .unwrap_or_default();
+            let games = reborn_trainer::process::discover(target).expect("discover");
             let session = games
                 .select(None, None)
                 .cloned()

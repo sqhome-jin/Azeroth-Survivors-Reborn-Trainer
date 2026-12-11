@@ -48,9 +48,26 @@ use mach2::{
 unsafe extern "C" {
     fn thread_create(parent_task: mach_port_t, child_act: *mut mach_port_t) -> kern_return_t;
     fn thread_terminate(target_act: mach_port_t) -> kern_return_t;
+    fn pthread_create_from_mach_thread(
+        thread: *mut libc::pthread_t,
+        attr: *const libc::pthread_attr_t,
+        start: usize,
+        arg: usize,
+    ) -> libc::c_int;
 }
 
-use super::{GAME_EXE, Games, Session, same_path};
+/// Native addresses (in the game) that a locked remote call sequence needs.
+pub(crate) struct RemoteMutexPlan {
+    pub mutex: usize,
+    pub try_lock: usize,
+    pub unlock: usize,
+    /// A `ret` instruction; a call returns by reaching it with `lr` set to it.
+    pub return_pc: usize,
+    /// A branch-to-self instruction used as the helper thread's entry point.
+    pub idle_pc: usize,
+}
+
+use super::{AZEROTH_SURVIVORS_EXE, GAME_EXE, GameTarget, Games, Session, same_path};
 
 const LAUNCHER: &str = "AzerothSurvivorsLauncher";
 const BUNDLE_ID: &str = "com.azreborn.survivors";
@@ -67,11 +84,16 @@ fn mach_error(code: kern_return_t, action: &str) -> io::Error {
     io::Error::other(format!("{action}: {detail} (kern_return {code})."))
 }
 
-/// Default location of the game binary installed by the official launcher.
-pub fn default_game_path() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("HOME")?)
-        .join("Library/Application Support/Azeroth Survivors")
-        .join(GAME_EXE);
+/// Default location of the selected game binary.
+pub fn default_game_path(target: GameTarget) -> Option<PathBuf> {
+    let path = match target {
+        GameTarget::Reborn => PathBuf::from(std::env::var_os("HOME")?)
+            .join("Library/Application Support/Azeroth Survivors")
+            .join(GAME_EXE),
+        GameTarget::AzerothSurvivors => {
+            PathBuf::from("/Applications/AzerothSurvivors-macos").join(AZEROTH_SURVIVORS_EXE)
+        }
+    };
     path.is_file().then_some(path)
 }
 
@@ -102,8 +124,8 @@ impl Task {
             }
             Self { port, owned: true }
         };
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         Ok(task)
     }
@@ -224,18 +246,19 @@ fn bsd_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     Ok(info)
 }
 
-fn identity(pid: u32) -> io::Result<Session> {
+fn identity(pid: u32, target: GameTarget) -> io::Result<Session> {
     let info = bsd_info(pid)?;
     Ok(Session {
         pid,
         created: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
         path: proc_path(pid)?,
+        target,
     })
 }
 
 #[cfg(test)]
 pub(crate) fn current_session_for_test() -> Session {
-    identity(std::process::id()).expect("current process session")
+    identity(std::process::id(), GameTarget::Reborn).expect("current process session")
 }
 
 fn process_name(info: &libc::proc_bsdinfo) -> String {
@@ -248,7 +271,7 @@ fn process_name(info: &libc::proc_bsdinfo) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-pub fn discover() -> io::Result<Games> {
+pub fn discover(target: GameTarget) -> io::Result<Games> {
     let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
     if needed <= 0 {
         return Err(io::Error::last_os_error());
@@ -266,12 +289,13 @@ pub fn discover() -> io::Result<Games> {
         return Err(io::Error::last_os_error());
     }
     pids.truncate(bytes as usize / std::mem::size_of::<i32>());
+    let exe_name = target.exe_name();
     let mut games = Games::default();
     for pid in pids.into_iter().filter(|&pid| pid > 0) {
         let Ok(info) = bsd_info(pid as u32) else {
             continue;
         };
-        if info.pbi_status == libc::SZOMB || process_name(&info) != GAME_EXE {
+        if info.pbi_status == libc::SZOMB || process_name(&info) != exe_name {
             continue;
         }
         match proc_path(pid as u32) {
@@ -279,6 +303,7 @@ pub fn discover() -> io::Result<Games> {
                 pid: pid as u32,
                 created: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
                 path,
+                target,
             }),
             Err(_) => games.inaccessible += 1,
         }
@@ -286,40 +311,48 @@ pub fn discover() -> io::Result<Games> {
     Ok(games)
 }
 
-/// Starts the official launcher, which updates and then starts the game.
-pub fn launch(path: &Path) -> io::Result<Session> {
+/// Starts the selected game (via official launcher for Reborn, or directly for AzerothSurvivors).
+pub fn launch(path: &Path, target: GameTarget) -> io::Result<Session> {
     let path = path.canonicalize()?;
-    if !path.is_file() || path.file_name().is_none_or(|name| name != GAME_EXE) {
+    let exe_name = target.exe_name();
+    if !path.is_file() || path.file_name().is_none_or(|name| name != exe_name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Choose the {GAME_EXE} binary."),
+            format!("Choose the {exe_name} binary."),
         ));
     }
-    if discover()?.running() {
+    if discover(target)?.running() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "Reborn is already running.",
+            format!("{} is already running.", target.display_name()),
         ));
     }
-    let launcher = path.with_file_name(LAUNCHER);
-    let mut child = if launcher.is_file() {
-        Command::new(&launcher)
+    let mut child = match target {
+        GameTarget::Reborn => {
+            let launcher = path.with_file_name(LAUNCHER);
+            if launcher.is_file() {
+                Command::new(&launcher)
+                    .current_dir(path.parent().expect("canonical executable parent"))
+                    .spawn()?
+            } else {
+                Command::new("/usr/bin/open")
+                    .arg("-b")
+                    .arg(BUNDLE_ID)
+                    .spawn()?
+            }
+        }
+        GameTarget::AzerothSurvivors => Command::new(&path)
             .current_dir(path.parent().expect("canonical executable parent"))
-            .spawn()?
-    } else {
-        Command::new("/usr/bin/open")
-            .arg("-b")
-            .arg(BUNDLE_ID)
-            .spawn()?
+            .spawn()?,
     };
-    // Reap the launcher when it exits so it never lingers as a zombie.
+    // Reap the child when it exits so it never lingers as a zombie.
     thread::spawn(move || {
         let _ = child.wait();
     });
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(500));
-        let games = discover()?;
+        let games = discover(target)?;
         if let Some(session) = games.select(Some(&path), None) {
             if !same_path(&session.path, &path) {
                 return Err(io::Error::other("The launched process identity changed."));
@@ -329,13 +362,16 @@ pub fn launch(path: &Path) -> io::Result<Session> {
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "The launcher did not start Reborn within two minutes.",
+        format!(
+            "The launcher did not start {} within two minutes.",
+            target.display_name()
+        ),
     ))
 }
 
 pub fn stop(session: &Session) -> io::Result<()> {
-    if identity(session.pid)? != *session {
-        return Err(io::Error::other("Reborn process identity changed."));
+    if identity(session.pid, session.target)? != *session {
+        return Err(io::Error::other("Game process identity changed."));
     }
     if unsafe { libc::kill(session.pid as i32, libc::SIGTERM) } != 0 {
         return Err(io::Error::last_os_error());
@@ -352,8 +388,8 @@ impl Reader {
 
     /// Address of the game's Mach-O header, which is the `__TEXT` segment start.
     pub fn module_base(&self, session: &Session) -> io::Result<usize> {
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         let mut header = [0u8; 16];
         for region in self.0.regions() {
@@ -392,6 +428,44 @@ impl Reader {
         self.0.read(address, bytes)
     }
 
+    pub fn scan_readable(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        mut visit: impl FnMut(usize, &[u8]),
+    ) -> io::Result<()> {
+        const CHUNK: usize = 1024 * 1024;
+        let regions: Vec<Range<usize>> = self
+            .0
+            .regions()
+            .filter(|region| {
+                region.readable()
+                    && region.tag != VM_MEMORY_STACK
+                    && (region.protection & VM_PROT_EXECUTE == 0)
+                    && (region.protection & mach2::vm_prot::VM_PROT_WRITE != 0)
+                    && region.range.len() <= 64 * 1024 * 1024
+            })
+            .map(|region| region.range)
+            .collect();
+        let mut buffer = vec![0u8; CHUNK];
+        for range in regions {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Search stopped.",
+                ));
+            }
+            let mut cursor = range.start;
+            while cursor < range.end {
+                let len = (range.end - cursor).min(CHUNK);
+                if self.0.read(cursor, &mut buffer[..len]).is_ok() {
+                    visit(cursor, &buffer[..len]);
+                }
+                cursor += len;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn write_value(&self, address: usize, value: &[u8]) -> io::Result<()> {
         self.0.write(address, value)
     }
@@ -406,9 +480,49 @@ impl Reader {
         self.0.remote_call(function, arg0, arg1, return_pc)
     }
 
+    /// Runs `work` on a dedicated game pthread that holds `plan.mutex`.
+    /// The mutex is always released by the same thread before it exits.
+    pub(crate) fn with_remote_mutex<R>(
+        &self,
+        plan: &RemoteMutexPlan,
+        cancel: &std::sync::atomic::AtomicBool,
+        work: impl FnOnce(&mut RemoteCalls<'_>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let mut guard = RemoteMutex {
+            calls: RemoteCalls::pthread(&self.0, plan.return_pc, plan.idle_pc)?,
+            mutex: plan.mutex,
+            unlock: plan.unlock,
+            locked: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !guard.locked {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Apply cancelled.",
+                ));
+            }
+            guard.locked = guard.calls.call(plan.try_lock, plan.mutex, 0)? as u32 & 0xff == 1;
+            if !guard.locked {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "The game is busy; try again.",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let result = work(&mut guard.calls);
+        match (result, guard.release()) {
+            (result, Ok(())) => result,
+            (_, Err(error)) => Err(error),
+        }
+    }
+
     pub fn stacks(&self, session: &Session) -> io::Result<Vec<Range<usize>>> {
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         let regions: Vec<_> = self
             .0
@@ -603,6 +717,241 @@ struct RemoteStack {
     top: usize,
 }
 
+/// A suspended game thread that executes one native call at a time and parks on
+/// `return_pc`. With `pthread` set it is a real pthread, so libpthread locks
+/// and the game's allocator work (a bare Mach thread has no TSD).
+pub(crate) struct RemoteCalls<'a> {
+    helper: HelperThread,
+    exceptions: ExceptionPort,
+    stack: RemoteStack,
+    _task: &'a Task,
+    return_pc: usize,
+    pthread: bool,
+}
+
+impl<'a> RemoteCalls<'a> {
+    fn bare(task: &'a Task, return_pc: usize) -> io::Result<Self> {
+        let stack = RemoteStack::allocate(task.port)?;
+        let mut thread = MACH_PORT_NULL;
+        let code = unsafe { thread_create(task.port, &mut thread) };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Creating the game call thread failed"));
+        }
+        Self::from_helper(task, HelperThread(thread), stack, return_pc, false)
+    }
+
+    fn from_helper(
+        task: &'a Task,
+        helper: HelperThread,
+        stack: RemoteStack,
+        return_pc: usize,
+        pthread: bool,
+    ) -> io::Result<Self> {
+        let exceptions = ExceptionPort::open()?;
+        let mask = EXC_MASK_BAD_ACCESS
+            | EXC_MASK_BAD_INSTRUCTION
+            | EXC_MASK_ARITHMETIC
+            | EXC_MASK_BREAKPOINT
+            | EXC_MASK_CRASH;
+        let code = unsafe {
+            thread_set_exception_ports(
+                helper.0,
+                mask,
+                exceptions.0,
+                (EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES) as i32,
+                ARM_THREAD_STATE64,
+            )
+        };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Protecting the game call thread failed"));
+        }
+        Ok(Self {
+            helper,
+            exceptions,
+            stack,
+            _task: task,
+            return_pc,
+            pthread,
+        })
+    }
+
+    fn pthread(task: &'a Task, return_pc: usize, idle_pc: usize) -> io::Result<Self> {
+        let mut bootstrap = Self::bare(task, return_pc)?;
+        let out = bootstrap.stack.address as usize;
+        let result = bootstrap.call_args(
+            pthread_create_from_mach_thread as *const () as usize,
+            [out, 0, idle_pc, 0],
+        )? as u32;
+        if result != 0 {
+            return Err(io::Error::other(format!(
+                "Creating a game pthread failed ({result})."
+            )));
+        }
+        let mut bytes = [0u8; 8];
+        task.read(out, &mut bytes)?;
+        let thread = usize::from_le_bytes(bytes);
+        let port = find_idle_thread(task.port, idle_pc, bootstrap.helper.0)?;
+        // From here the thread is terminated if anything fails.
+        let helper = HelperThread(port);
+        let code = unsafe { thread_suspend(helper.0) };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Preparing the game pthread failed"));
+        }
+        let mut calls = Self::from_helper(
+            task,
+            helper,
+            RemoteStack::allocate(task.port)?,
+            return_pc,
+            true,
+        )?;
+        let detached = calls.call(libc::pthread_detach as *const () as usize, thread, 0)? as u32;
+        if detached != 0 {
+            return Err(io::Error::other(format!(
+                "Detaching the game pthread failed ({detached})."
+            )));
+        }
+        Ok(calls)
+    }
+
+    fn start(&mut self, function: usize, args: [usize; 4]) -> io::Result<()> {
+        let mut state = arm_thread_state64_t::new();
+        for (register, arg) in state.__x.iter_mut().zip(args) {
+            *register = arg as u64;
+        }
+        state.__sp = self.stack.top as u64;
+        state.__pc = function as u64;
+        state.__lr = self.return_pc as u64;
+        let code = unsafe {
+            thread_set_state(
+                self.helper.0,
+                ARM_THREAD_STATE64,
+                (&mut state as *mut arm_thread_state64_t).cast(),
+                arm_thread_state64_t::count(),
+            )
+        };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Preparing the game call failed"));
+        }
+        let code = unsafe { thread_resume(self.helper.0) };
+        if code != KERN_SUCCESS {
+            return Err(mach_error(code, "Starting the game call failed"));
+        }
+        Ok(())
+    }
+
+    /// Calls `function(arg0, arg1)` and returns `x0`.
+    pub(crate) fn call(&mut self, function: usize, arg0: usize, arg1: usize) -> io::Result<usize> {
+        self.call_args(function, [arg0, arg1, 0, 0])
+    }
+
+    fn call_args(&mut self, function: usize, args: [usize; 4]) -> io::Result<usize> {
+        self.start(function, args)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut state = arm_thread_state64_t::new();
+            let mut count = arm_thread_state64_t::count();
+            let code = unsafe {
+                thread_get_state(
+                    self.helper.0,
+                    ARM_THREAD_STATE64,
+                    (&mut state as *mut arm_thread_state64_t).cast(),
+                    &mut count,
+                )
+            };
+            if self.exceptions.pending()? {
+                return Err(io::Error::other(format!(
+                    "The native game call {function:#x} faulted at {:#x}.",
+                    state.__pc
+                )));
+            }
+            if code == KERN_SUCCESS && state.__pc == self.return_pc as u64 {
+                let code = unsafe { thread_suspend(self.helper.0) };
+                if code != KERN_SUCCESS {
+                    return Err(mach_error(code, "Stopping the completed game call failed"));
+                }
+                return Ok(state.__x[0] as usize);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The native game call timed out.",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for RemoteCalls<'_> {
+    fn drop(&mut self) {
+        if !self.pthread {
+            return;
+        }
+        // Let libpthread free the thread's own stack and TSD.
+        let exited = self
+            .start(libc::pthread_exit as *const () as usize, [0; 4])
+            .is_ok()
+            && {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let mut state = arm_thread_state64_t::new();
+                    let mut count = arm_thread_state64_t::count();
+                    let code = unsafe {
+                        thread_get_state(
+                            self.helper.0,
+                            ARM_THREAD_STATE64,
+                            (&mut state as *mut arm_thread_state64_t).cast(),
+                            &mut count,
+                        )
+                    };
+                    if code != KERN_SUCCESS {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+        if !exited {
+            crate::diagnostic_log::event(
+                "apply.rogue.thread_cleanup",
+                format_args!("the game pthread did not exit; terminating it"),
+            );
+        }
+    }
+}
+
+struct RemoteMutex<'a> {
+    calls: RemoteCalls<'a>,
+    mutex: usize,
+    unlock: usize,
+    locked: bool,
+}
+
+impl RemoteMutex<'_> {
+    fn release(&mut self) -> io::Result<()> {
+        if self.locked {
+            let result = self.calls.call(self.unlock, self.mutex, 0)? as u32;
+            if result != 0 {
+                return Err(io::Error::other(format!(
+                    "Unlocking the game mutex failed ({result})."
+                )));
+            }
+            self.locked = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RemoteMutex<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            crate::diagnostic_log::event("apply.rogue.unlock_failed", format_args!("{error}"));
+        }
+    }
+}
+
 impl RemoteStack {
     fn allocate(task: mach_port_t) -> io::Result<Self> {
         let size = 1024 * 1024;
@@ -695,8 +1044,8 @@ pub struct FrozenThreads<'a> {
 
 impl<'a> FrozenThreads<'a> {
     pub fn acquire(session: &Session, reader: &'a Reader) -> io::Result<Self> {
-        if identity(session.pid)? != *session {
-            return Err(io::Error::other("Reborn process identity changed."));
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
         }
         let mut threads = list_thread_ports(reader.0.port)?;
         let mut suspended = Vec::with_capacity(threads.len());
@@ -754,6 +1103,49 @@ impl Drop for FrozenThreads<'_> {
                 mach_port_deallocate(mach_task_self(), thread);
             }
         }
+    }
+}
+
+/// Finds the thread parked on `idle_pc` and releases every other thread port.
+fn find_idle_thread(
+    task: mach_port_t,
+    idle_pc: usize,
+    exclude: mach_port_t,
+) -> io::Result<mach_port_t> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut found = None;
+        for thread in list_thread_ports(task)? {
+            let mut state = arm_thread_state64_t::new();
+            let mut count = arm_thread_state64_t::count();
+            let code = unsafe {
+                thread_get_state(
+                    thread,
+                    ARM_THREAD_STATE64,
+                    (&mut state as *mut arm_thread_state64_t).cast(),
+                    &mut count,
+                )
+            };
+            if found.is_none()
+                && thread != exclude
+                && code == KERN_SUCCESS
+                && state.__pc as usize == idle_pc
+            {
+                found = Some(thread);
+            } else {
+                unsafe { mach_port_deallocate(mach_task_self(), thread) };
+            }
+        }
+        if let Some(thread) = found {
+            return Ok(thread);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The game pthread did not start.",
+            ));
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -831,11 +1223,70 @@ mod tests {
         std::arch::naked_asm!("ret")
     }
 
+    #[unsafe(naked)]
+    unsafe extern "C" fn trainer_remote_idle() {
+        std::arch::naked_asm!("2:", "b 2b")
+    }
+
+    unsafe extern "C" fn trainer_try_lock(mutex: usize) -> usize {
+        usize::from(unsafe { libc::pthread_mutex_trylock(mutex as *mut _) } == 0)
+    }
+
+    #[test]
+    fn remote_mutex_is_held_by_one_pthread_and_released_after_errors() {
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
+        let reader = Reader::open(&session).unwrap();
+        let mut mutex = std::mem::MaybeUninit::<libc::pthread_mutex_t>::uninit();
+        unsafe {
+            let mut attr = std::mem::MaybeUninit::uninit();
+            assert_eq!(libc::pthread_mutexattr_init(attr.as_mut_ptr()), 0);
+            assert_eq!(
+                libc::pthread_mutexattr_settype(attr.as_mut_ptr(), libc::PTHREAD_MUTEX_ERRORCHECK),
+                0
+            );
+            assert_eq!(
+                libc::pthread_mutex_init(mutex.as_mut_ptr(), attr.as_ptr()),
+                0
+            );
+            assert_eq!(libc::pthread_mutexattr_destroy(attr.as_mut_ptr()), 0);
+        }
+        let plan = RemoteMutexPlan {
+            mutex: mutex.as_mut_ptr() as usize,
+            try_lock: trainer_try_lock as *const () as usize,
+            unlock: libc::pthread_mutex_unlock as *const () as usize,
+            return_pc: trainer_remote_halt as *const () as usize,
+            idle_pc: trainer_remote_idle as *const () as usize,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut slot = 0u64;
+        let result: io::Result<()> = reader.with_remote_mutex(&plan, &cancel, |calls| {
+            // The lock is held by the helper, so this thread cannot take it.
+            assert_ne!(
+                unsafe { libc::pthread_mutex_trylock(mutex.as_mut_ptr()) },
+                0
+            );
+            let value = calls.call(
+                trainer_remote_store as *const () as usize,
+                0x72,
+                &mut slot as *mut u64 as usize,
+            )?;
+            assert_eq!(value, 0x72);
+            Err(io::Error::other("intentional work failure"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "intentional work failure");
+        assert_eq!(slot, 0x72);
+        unsafe {
+            assert_eq!(libc::pthread_mutex_trylock(mutex.as_mut_ptr()), 0);
+            assert_eq!(libc::pthread_mutex_unlock(mutex.as_mut_ptr()), 0);
+            assert_eq!(libc::pthread_mutex_destroy(mutex.as_mut_ptr()), 0);
+        }
+    }
+
     #[test]
     fn writer_acquires_idle_lock_and_serializes_stat_writes() {
         use std::cell::UnsafeCell;
 
-        let session = identity(std::process::id()).unwrap();
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
         let writer = StatWriter::open(&session).unwrap();
         let competing_session = session.clone();
         assert!(
@@ -861,7 +1312,7 @@ mod tests {
 
     #[test]
     fn own_module_base_is_a_mach_o_executable_and_has_stacks() {
-        let session = identity(std::process::id()).unwrap();
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
         let reader = Reader::open(&session).unwrap();
         let base = reader.module_base(&session).unwrap();
         let mut magic = [0u8; 4];
@@ -875,7 +1326,7 @@ mod tests {
 
     #[test]
     fn remote_call_runs_without_suspending_the_caller() {
-        let session = identity(std::process::id()).unwrap();
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
         let reader = Reader::open(&session).unwrap();
         let mut slot = 0u64;
         reader

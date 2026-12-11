@@ -12,11 +12,12 @@ use sha2::{Digest, Sha256};
 use crate::{
     diagnostic_log::event,
     integrity,
-    process::{FrozenThreads, Reader, Session, StatWriter},
+    process::{FrozenThreads, GameTarget, Reader, Session, StatWriter},
     stat_fields::{self, FIELDS},
 };
 
 mod arm64;
+mod rogue;
 
 type Array = [usize; 4]; // selected index, count, vector pointer, stride
 type Guard = (usize, Vec<u8>);
@@ -617,6 +618,9 @@ fn try_candidate(
 }
 
 pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
+    if session.target == GameTarget::AzerothSurvivors {
+        return rogue::find(session, stop);
+    }
     let started = Instant::now();
     event(
         "hunt.opening_process",
@@ -823,6 +827,7 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
             index: character.index,
             name: character.name.clone(),
             stamp: (file.len(), file.modified().ok()),
+            rogue: None,
         })
     });
     let mapped_stats = profile
@@ -871,9 +876,33 @@ pub struct VerifiedStats {
     index: usize,
     name: String,
     stamp: (u64, Option<SystemTime>),
+    rogue: Option<rogue::RogueProof>,
 }
 
 impl VerifiedStats {
+    pub(super) fn from_rogue(proof: rogue::RogueProof) -> Self {
+        Self {
+            session: proof.session.clone(),
+            plan: Plan {
+                build: proof.build.clone(),
+                array: [0; 4],
+                name: 0,
+                stats: 0,
+                guards: Vec::new(),
+                guard: integrity::GuardSupport::Absent,
+            },
+            hero: proof.game_addr,
+            game: proof.game_addr,
+            identity: proof.game_addr,
+            identity_offset: 0,
+            count: 1,
+            index: 0,
+            name: "Azeroth Survivors".into(),
+            stamp: proof.stamp,
+            rogue: Some(proof),
+        }
+    }
+
     pub fn session_ref(&self) -> &Session {
         &self.session
     }
@@ -1048,6 +1077,18 @@ pub fn apply_stats(
     targets: &Targets,
     cancel: &AtomicBool,
 ) -> io::Result<ApplyOutcome> {
+    apply_stats_with_progress(proof, targets, cancel, &mut || {})
+}
+
+pub(crate) fn apply_stats_with_progress(
+    proof: &VerifiedStats,
+    targets: &Targets,
+    cancel: &AtomicBool,
+    notify_waiting: &mut dyn FnMut(),
+) -> io::Result<ApplyOutcome> {
+    if let Some(rogue_proof) = &proof.rogue {
+        return rogue::apply_stats(rogue_proof, targets, cancel, notify_waiting);
+    }
     let profile = stat_profile(&proof.plan)
         .ok_or_else(|| io::Error::other("This build has no verified stat mapping."))?;
     cancelled(cancel)?;

@@ -48,15 +48,21 @@ struct RootView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 connectionBadge
                 Button(store.t("Run", "运行"), action: store.runGame)
+                    .disabled(store.busyOperation != nil)
                 Button(store.t("Stop", "停止"), action: store.requestStop)
-                Button(store.busyOperation == "find" ? store.t("Stop Search", "停止查找") : store.t("Find", "查找")) {
-                    if store.busyOperation == "find" {
+                Button(store.busyOperation == "find" || store.busyOperation == "apply"
+                    ? store.t("Cancel", "取消")
+                    : store.t("Find", "查找"))
+                {
+                    if store.busyOperation == "find" || store.busyOperation == "apply" {
                         store.cancelBusy()
                     } else {
                         store.findStats(applyChecked: true)
                     }
                 }
+                .disabled(store.busyOperation != nil && store.busyOperation != "find" && store.busyOperation != "apply")
                 Button(store.t("Read", "读取"), action: store.readValues)
+                    .disabled(store.busyOperation != nil)
             }
         }
         .alert(store.t("Stop game?", "停止游戏？"), isPresented: $store.confirmStop) {
@@ -106,6 +112,17 @@ struct GameView: View {
     var body: some View {
         Form {
             Section(store.t("Game", "游戏")) {
+                Picker(
+                    store.t("Target Game", "目标游戏"),
+                    selection: Binding(
+                        get: { store.settings.targetGame },
+                        set: { store.setTargetGame($0) }
+                    )
+                ) {
+                    Text("Azeroth Survivors: Reborn").tag("reborn")
+                    Text("Azeroth Survivors").tag("azeroth_survivors")
+                }
+                .pickerStyle(.segmented)
                 LabeledContent(store.t("Executable", "可执行文件")) {
                     Text(store.settings.gamePath ?? store.t("Not set", "未设置"))
                         .lineLimit(2)

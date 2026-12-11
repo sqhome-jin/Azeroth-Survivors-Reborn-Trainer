@@ -1,6 +1,6 @@
 # Azeroth Survivor Reborn Trainer for MacOS
 
-macOS Apple Silicon trainer for solo runs in [Azeroth Survivors: Reborn](https://azreborn.com/).
+macOS Apple Silicon trainer for solo runs in [Azeroth Survivors: Reborn](https://azreborn.com/) and Azeroth Survivors.
 Find your character, read current combat stats, and apply individual targets.
 
 [中文说明](README.md)
@@ -11,23 +11,24 @@ Find your character, read current combat stats, and apply individual targets.
 
 ## Interface
 
-The current release is **1.2.1**. The Stats page chooses values and targets. The Game page confirms the executable and process.
+The current source version is **1.2.1**. The Stats page chooses values and targets. The Game page selects the game and confirms its executable and process. The latest release may not include unreleased source changes.
 
 ![Stats page: enable stats and set targets](docs/screenshots/stats-en.png)
 
 ![Game page: locate the executable and see the process](docs/screenshots/game-en.png)
 
-## Supported game version
+## Supported game versions
 
-The trainer supports [Azeroth Survivors: Reborn](https://azreborn.com/) **0.8.13**.
+- **Azeroth Survivors: Reborn**: supports **0.8.13**.
+- **Azeroth Survivors** (`wenilla_rogue`): combat stat changes using native recomputation support the game build whose SHA-256 starts with `0da44cc5b45c`. Other builds will not call unverified native game functions.
 
-**Find** analyses the game executable and locates the character and combat-stat block in memory. The combat stats below sit inside that block, so a small game update usually does not need hand-entered offsets.
+**Find** analyses the selected game executable and locates the current character and stats in memory. Each game has its own discovery and write pipeline.
 
 Version 1.2.1 keeps integrity-guard support on 0.8.13: Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first.
 
 ## Stats you can change
 
-On 0.8.13 the trainer can read and write:
+On Reborn 0.8.13 the trainer can read and write:
 
 | Stat | Range |
 | --- | --- |
@@ -43,17 +44,19 @@ On 0.8.13 the trainer can read and write:
 | Extra targets | 0–32 |
 | Luck bonus | 0–9999% |
 
-Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on 0.8.13 they show as unavailable. On a verified build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
+Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on Reborn 0.8.13 they show as unavailable. On a verified Reborn build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
+
+The verified Azeroth Survivors build has separate stat mappings, including cooldown reduction, Echo chance, health, run gold, and rerolls; the interface shows which fields are available. Combat stats are applied through the game's modifiers and recomputation. Game caps still apply, and a fixed modifier may result in a different final value after upgrades or buffs.
 
 ## Use the trainer
 
 1. Download `Azeroth.Survivor.Reborn.Trainer.macos-arm64.zip`, extract it, and move **Azeroth Survivor Reborn Trainer.app** to Applications.
-2. Start Reborn through its official launcher, then open the trainer.
-3. Choose the stats to enable and set their targets.
+2. Start the selected game, then open the trainer. Start Reborn through its official launcher.
+3. Select the target on the **Game** page and confirm its executable. On the Stats page, choose the stats to enable and set their targets.
 4. Start a run and click **Find**. The trainer discovers the character in memory and applies each enabled target once after verifying the selected character and stat mapping.
 5. Use **Apply** to set the selected stat again, or **Read** to refresh values without writing.
 
-If the game reports that another program modified its memory, fully quit and restart the game before opening the trainer and starting a new run. Do not keep applying stats to an already-marked process.
+If Reborn reports that another program modified its memory, fully quit and restart the game before opening the trainer and starting a new run. Do not keep applying stats to an already-marked process.
 
 ## Troubleshooting
 
@@ -78,9 +81,12 @@ Gatekeeper blocks the unzipped app:
 xattr -d com.apple.quarantine "/Applications/Azeroth Survivor Reborn Trainer.app"
 ```
 
-The trainer looks for the game at
-`~/Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame` by default.
-Use **Locate…** if your install path differs.
+Default game paths:
+
+- Reborn: `~/Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame`
+- Azeroth Survivors: `/Applications/AzerothSurvivors-macos/AzerothSurvivors`
+
+Use **Locate…** if your install path differs. Custom paths are saved separately for each game.
 
 Use the sidebar preferences for English or Simplified Chinese and System, Light,
 or Dark appearance. Selections are remembered.

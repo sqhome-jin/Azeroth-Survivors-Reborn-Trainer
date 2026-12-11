@@ -1,6 +1,6 @@
 # Azeroth Survivor Reborn Trainer for MacOS
 
-适用于 Apple Silicon 的 macOS 修改器，用于 [Azeroth Survivors: Reborn](https://azreborn.com/) 单人局。
+适用于 Apple Silicon 的 macOS 修改器，用于 [Azeroth Survivors: Reborn](https://azreborn.com/) 和 Azeroth Survivors 单人局。
 可查找角色、读取当前战斗属性，并分别应用目标值。
 
 [English README](README.en.md)
@@ -11,7 +11,7 @@
 
 ## 界面
 
-当前版本是 **1.2.1**。属性页勾选要改的数值并设置目标；游戏页确认可执行文件和进程。
+当前源码版本是 **1.2.1**。属性页勾选要改的数值并设置目标；游戏页选择目标游戏并确认可执行文件和进程。最新发布包不一定包含尚未发布的源码改动。
 
 ![属性页：勾选属性并设置目标值](docs/screenshots/stats-zh.png)
 
@@ -19,15 +19,16 @@
 
 ## 支持的游戏版本
 
-当前支持 [Azeroth Survivors: Reborn](https://azreborn.com/) **0.8.13**。
+- **Azeroth Survivors: Reborn**：支持 **0.8.13**。
+- **Azeroth Survivors**（`wenilla_rogue`）：通过原生重算修改战斗属性仅支持 SHA-256 前 12 位为 `0da44cc5b45c` 的游戏构建；其他构建不会调用未经验证的游戏原生函数。
 
-**查找** 会分析游戏可执行文件，在内存里定位角色和战斗属性块。下面这些战斗属性都在这个块里，所以游戏小版本更新后通常不用手填偏移。
+**查找** 会分析所选游戏的可执行文件，在内存中定位当前角色和属性。两个游戏使用独立的查找与写入管线。
 
 1.2.1 适配 0.8.13 的完整性保护：查找时会过滤旧栈帧和 Guard 的影子副本，应用时暂停游戏线程并调用游戏自己的 Guard 重封。若发现进程已经被标记，修改器会拒绝继续写入，需重启游戏后再试。
 
 ## 可修改的属性
 
-在 0.8.13 上可以读取并写入：
+在 Reborn 0.8.13 上可以读取并写入：
 
 | 属性 | 范围 |
 | --- | --- |
@@ -43,17 +44,19 @@
 | 额外目标 | 0–32 |
 | 幸运加成 | 0–9999% |
 
-界面里还有冷却缩减、回响概率、当前生命值、最大生命值、本局金币和重掷次数。这些要按具体构建单独验证位置，在 0.8.13 上会显示为不可用。已验证的版本里，当前生命值跟随最大生命值。回响概率还需要这一局里已经生效的回响效果。
+界面里还有冷却缩减、回响概率、当前生命值、最大生命值、本局金币和重掷次数。这些要按具体构建单独验证位置，在 Reborn 0.8.13 上会显示为不可用。已验证的 Reborn 版本里，当前生命值跟随最大生命值。回响概率还需要这一局里已经生效的回响效果。
+
+Azeroth Survivors 的已验证构建另有独立属性映射，包括冷却缩减、回响概率、生命值、本局金币和重掷次数；实际可用项以界面显示为准。战斗属性通过游戏的修正项和重算机制应用，游戏自身的上限仍然生效；升级或获得增益后，固定修正量可能使最终值发生变化。
 
 ## 使用方法
 
 1. 下载 `Azeroth.Survivor.Reborn.Trainer.macos-arm64.zip`，解压后将 **Azeroth Survivor Reborn Trainer.app** 移到「应用程序」。
-2. 通过官方启动器启动游戏，再打开修改器。
-3. 勾选要修改的属性，并设置目标值。
+2. 启动所选游戏，再打开修改器。Reborn 使用官方启动器启动。
+3. 在 **游戏** 页选择目标游戏，确认可执行文件；在属性页勾选要修改的属性，并设置目标值。
 4. 进入一局后点击 **查找**。修改器会在内存中定位角色；在验证角色与属性映射后，对已勾选目标各写入一次。
 5. 使用 **应用** 再次写入当前选中属性；使用 **读取** 仅刷新当前值，不写入。
 
-如果游戏提示“另一个程序修改了游戏的内存”，请先完全退出并重新启动游戏，再打开修改器开始新的一局。不要在已经出现该提示的进程中继续应用。
+如果 Reborn 提示“另一个程序修改了游戏的内存”，请先完全退出并重新启动游戏，再打开修改器开始新的一局。不要在已经出现该提示的进程中继续应用。
 
 ## 故障排查
 
@@ -73,9 +76,12 @@ tail -n 40 -f ~/Library/Application\ Support/Azeroth\ Survivor\ Reborn\ Trainer/
 xattr -d com.apple.quarantine "/Applications/Azeroth Survivor Reborn Trainer.app"
 ```
 
-默认游戏路径为
-`~/Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame`。
-路径不同时，请使用 **定位…**。
+默认游戏路径：
+
+- Reborn：`~/Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame`
+- Azeroth Survivors：`/Applications/AzerothSurvivors-macos/AzerothSurvivors`
+
+路径不同时，请使用 **定位…**。两个游戏的自定义路径分别保存。
 
 侧栏可切换英文 / 简体中文，以及跟随系统、浅色、深色外观；选择会自动保存。
 

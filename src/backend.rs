@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::{
     diagnostic_log::{self, Log},
     hunt::{self, VerifiedStats},
-    process::{self, Session},
+    process::{self, GameTarget, Session},
     settings::{self, Settings, SettingsDto},
     stats_ui::STATS,
     update,
@@ -48,6 +48,7 @@ struct ProofEntry {
 
 struct BackendInner {
     next_id: u64,
+    target: GameTarget,
     sessions: HashMap<SessionId, Session>,
     proofs: HashMap<ProofId, ProofEntry>,
     jobs: HashMap<JobId, Arc<AtomicBool>>,
@@ -59,6 +60,16 @@ pub struct Backend {
     inner: Arc<Mutex<BackendInner>>,
 }
 
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.with_mut(|inner| {
+            for cancel in inner.jobs.values() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
 impl Backend {
     pub fn create() -> Self {
         let log = settings::state_directory()
@@ -68,9 +79,13 @@ impl Backend {
             "backend.start",
             format_args!("version={}", env!("CARGO_PKG_VERSION")),
         );
+        let target = Settings::load()
+            .map(|settings| settings.target_game())
+            .unwrap_or_default();
         Self {
             inner: Arc::new(Mutex::new(BackendInner {
                 next_id: 1,
+                target,
                 sessions: HashMap::new(),
                 proofs: HashMap::new(),
                 jobs: HashMap::new(),
@@ -127,17 +142,36 @@ impl Backend {
         Ok(settings::state_directory()?.join("reborn-settings.json"))
     }
 
+    pub fn target(&self) -> GameTarget {
+        self.with_mut(|inner| inner.target)
+    }
+
     pub fn load_settings(&self) -> io::Result<SettingsDto> {
-        Ok(Settings::load()?.to_dto())
+        let settings = Settings::load()?;
+        let target = settings.target_game();
+        self.with_mut(|inner| inner.target = target);
+        Ok(settings.to_dto())
     }
 
     pub fn save_settings(&self, dto: SettingsDto) -> io::Result<()> {
+        let target = GameTarget::parse(&dto.target_game);
         let mut settings = Settings::load()?;
-        settings.apply_dto(&dto)
+        settings.apply_dto(&dto)?;
+        self.with_mut(|inner| {
+            if inner.target != target {
+                for cancel in inner.jobs.values() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                inner.target = target;
+                inner.sessions.clear();
+                inner.proofs.clear();
+            }
+        });
+        Ok(())
     }
 
     pub fn default_game_path(&self) -> Option<String> {
-        process::default_game_path().map(|path| path.display().to_string())
+        process::default_game_path(self.target()).map(|path| path.display().to_string())
     }
 
     pub fn diagnostics_paths(&self) -> io::Result<Value> {
@@ -198,7 +232,7 @@ impl Backend {
     }
 
     pub fn discover_sync(&self) -> io::Result<Value> {
-        let games = process::discover()?;
+        let games = process::discover(self.target())?;
         self.with_mut(|inner| {
             let known: Vec<_> = games.sessions().to_vec();
             inner
@@ -297,6 +331,7 @@ impl Backend {
     }
 
     pub fn launch_async(&self, path: PathBuf) -> JobId {
+        let target = self.target();
         self.spawn_job("launch", move |job_id, cancel, inner| {
             let result = (|| {
                 if cancel.load(Ordering::Relaxed) {
@@ -305,7 +340,7 @@ impl Backend {
                         "Launch cancelled.",
                     ));
                 }
-                let session = process::launch(&path)?;
+                let session = process::launch(&path, target)?;
                 let mut guard = inner.lock().expect("backend lock");
                 let session_id = Backend::store_session(&mut guard, session.clone());
                 Ok(serde_json::json!({
@@ -412,14 +447,30 @@ impl Backend {
             }
         };
         self.spawn_job("apply", move |job_id, cancel, inner| {
-            let result = hunt::apply_stats(&proof, &targets, &cancel).map(|outcome| {
-                serde_json::json!({
-                    "values": outcome.values,
-                    "applied": outcome.applied.into_iter().collect::<Vec<_>>(),
-                    "skipped": outcome.skipped,
-                    "integrity": outcome.integrity,
-                })
-            });
+            let mut notify_waiting = || {
+                let mut guard = inner.lock().expect("backend lock");
+                Backend::push_event(
+                    &mut guard,
+                    BackendEvent {
+                        kind: "job_waiting".into(),
+                        job_id: Some(job_id.0),
+                        operation: Some("apply".into()),
+                        code: Some("waiting_for_game".into()),
+                        message: None,
+                        payload: Value::Null,
+                    },
+                );
+            };
+            let result =
+                hunt::apply_stats_with_progress(&proof, &targets, &cancel, &mut notify_waiting)
+                    .map(|outcome| {
+                        serde_json::json!({
+                            "values": outcome.values,
+                            "applied": outcome.applied.into_iter().collect::<Vec<_>>(),
+                            "skipped": outcome.skipped,
+                            "integrity": outcome.integrity,
+                        })
+                    });
             let mut guard = inner.lock().expect("backend lock");
             match result {
                 Ok(payload) => Backend::finish_ok(&mut guard, job_id, "apply", payload),

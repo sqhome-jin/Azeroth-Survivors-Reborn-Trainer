@@ -1,7 +1,9 @@
 import Foundation
 
 struct SettingsDTO: Codable, Equatable {
+    var targetGame: String
     var gamePath: String?
+    var gamePaths: [String: String]
     var language: String
     var appearance: String
     var enabledStats: [String]
