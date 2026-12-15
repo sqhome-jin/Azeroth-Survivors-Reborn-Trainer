@@ -11,7 +11,7 @@ Find your character, read current combat stats, and apply individual targets.
 
 ## Interface
 
-The current source version is **1.2.1**. The Stats page chooses values and targets. The Game page selects the game and confirms its executable and process. The latest release may not include unreleased source changes.
+The current source version is **1.2.2**. The Stats page chooses values and targets. The Game page selects the game and confirms its executable and process. The latest release may not include unreleased source changes.
 
 ![Stats page: enable stats and set targets](docs/screenshots/stats-en.png)
 
@@ -19,16 +19,16 @@ The current source version is **1.2.1**. The Stats page chooses values and targe
 
 ## Supported game versions
 
-- **Azeroth Survivors: Reborn**: supports **0.8.13**.
+- **Azeroth Survivors: Reborn**: supports **0.8.13** and the newer build whose SHA-256 starts with `6e694918ecd1`.
 - **Azeroth Survivors** (`wenilla_rogue`): combat stat changes using native recomputation support the game build whose SHA-256 starts with `0da44cc5b45c`. Other builds will not call unverified native game functions.
 
 **Find** analyses the selected game executable and locates the current character and stats in memory. Each game has its own discovery and write pipeline.
 
-Version 1.2.1 keeps integrity-guard support on 0.8.13: Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first.
+Version 1.2.2 fixes `Player array unavailable` after newer Reborn code added a critical-strike bonus call, and adds a separately verified Guard layout for `6e694918ecd1`. Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first. Unverified guards still refuse writes.
 
 ## Stats you can change
 
-On Reborn 0.8.13 the trainer can read and write:
+On Reborn 0.8.13 and build `6e694918ecd1` the trainer can read and write:
 
 | Stat | Range |
 | --- | --- |
@@ -44,7 +44,7 @@ On Reborn 0.8.13 the trainer can read and write:
 | Extra targets | 0–32 |
 | Luck bonus | 0–9999% |
 
-Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on Reborn 0.8.13 they show as unavailable. On a verified Reborn build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
+Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on the Reborn builds above they show as unavailable. On a verified Reborn build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
 
 The verified Azeroth Survivors build has separate stat mappings, including cooldown reduction, Echo chance, health, run gold, and rerolls; the interface shows which fields are available. Combat stats are applied through the game's modifiers and recomputation. Game caps still apply, and a fixed modifier may result in a different final value after upgrades or buffs.
 

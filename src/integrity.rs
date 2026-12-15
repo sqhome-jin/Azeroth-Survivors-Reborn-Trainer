@@ -12,6 +12,7 @@ use serde::Serialize;
 pub const BUILD_085: &str = "9bef919bebf6";
 pub const BUILD_0810: &str = "ac671fe5e171";
 pub const BUILD_0813: &str = "bb5a192735b3";
+pub const BUILD_6E694918ECD1: &str = "6e694918ecd1";
 
 const TAMPER_LATCH_RVA_085: usize = 0x0b5a_223c;
 pub const GUARD_OFFSET_085: usize = 0x30;
@@ -208,7 +209,42 @@ pub fn for_build(build: &str) -> GuardSupport {
         BUILD_085 => GuardSupport::Reseal(plan_085()),
         BUILD_0810 => GuardSupport::Reseal(plan_0810()),
         BUILD_0813 => GuardSupport::Reseal(plan_0813()),
+        BUILD_6E694918ECD1 => GuardSupport::Reseal(plan_6e694918ecd1()),
         _ => GuardSupport::Absent,
+    }
+}
+
+// This build's seal includes history capture before compute_integrity, and its
+// check is called through a wrapper. The legacy dynamic scan cannot prove it.
+pub fn plan_6e694918ecd1() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: 0x0b41_f238,
+        seal_rva: 0x06b2_2d50,
+        seal_return_rva: 0x06b2_3128,
+        session_guard_offset: 0x68d0,
+        session_run_offset: 0xa0,
+        session_mode: SessionMode::PairAt { offset: 0 },
+        twin_armed_offset: 0xa0,
+        twin_vec_offset: 0xb0,
+        twin_mirror_offset: 0x1530,
+        twin_selected_offset: 0x2228,
+        player_identity_offset: Some(0xf0),
+        critical_ranges: vec![
+            0x06b2_0798..0x06b3_cbe0,
+            0x0624_2450..0x0624_3fd4,
+            0x0004_01e4..0x0004_0398,
+            0x050f_47c8..0x050f_497c,
+            0x066d_3e00..0x066d_43fc,
+            0x0671_545c..0x0671_55a8,
+            0x0674_a40c..0x0674_a514,
+            0x0676_14c8..0x0676_184c,
+            0x0683_a9b8..0x0683_aaf0,
+            0x0694_76b8..0x0694_7890,
+            0x06a7_95b4..0x06a7_96a0,
+            0x06ab_5864..0x06ab_59ac,
+            0x06ab_e6e0..0x06ab_e750,
+            0x070c_5f64..0x070c_5f78,
+        ],
     }
 }
 

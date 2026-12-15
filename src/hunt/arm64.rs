@@ -88,6 +88,11 @@ enum Op {
         n: u8,
         imm: usize,
     },
+    AddRegistersW {
+        d: u8,
+        n: u8,
+        m: u8,
+    },
     /// `b.<cond>` with the ARM condition code.
     Branch {
         cond: u8,
@@ -141,6 +146,11 @@ impl Op {
                 n: rn,
                 imm: imm12,
             },
+            _ if word & 0xffe0_fc00 == 0x0b00_0000 => Op::AddRegistersW {
+                d: rt,
+                n: rn,
+                m: rm,
+            },
             _ if word & 0xff00_0010 == 0x5400_0000 => Op::Branch {
                 cond: (word & 15) as u8,
             },
@@ -170,6 +180,7 @@ impl Op {
         match self {
             Op::LoadX { t, .. } | Op::LoadW { t, .. } => Some(t),
             Op::AddW { d, .. }
+            | Op::AddRegistersW { d, .. }
             | Op::MoveImmediate { d, .. }
             | Op::MoveRegister { d, .. }
             | Op::MultiplyAdd { d, .. } => Some(d),
@@ -190,6 +201,7 @@ const CONDITION_HS: u8 = 2;
 struct Root {
     array: Array,
     hero: u8,
+    game: u8,
     /// Index of the instruction after `madd`, relative to the first `ldr`.
     length: usize,
 }
@@ -300,6 +312,7 @@ fn root(ops: &[Op], previous: Option<Op>) -> Option<Root> {
     Some(Root {
         array: [*index, count, pointer, stride],
         hero,
+        game,
         length: length + 1,
     })
 }
@@ -339,6 +352,9 @@ impl Hero {
 /// slot: `ldr wT, [hero, #stats + 16]; add wT, wT, #8`. Returns the stat block
 /// offset and the index just past the `add`.
 fn crit_anchor(root: Root, tail: &[Op]) -> Option<(usize, usize)> {
+    if let Some(anchor) = called_crit_anchor(root, tail) {
+        return Some(anchor);
+    }
     let mut hero = Hero::new(root);
     for (position, &op) in tail.iter().enumerate().take(12) {
         if let Op::LoadW { t, n, offset } = op
@@ -360,6 +376,76 @@ fn crit_anchor(root: Root, tail: &[Op]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// Newer Reborn routines preserve the stat across a bonus call, recheck the
+/// selected player, then add the returned bonus and the same base of 8.
+fn called_crit_anchor(root: Root, tail: &[Op]) -> Option<(usize, usize)> {
+    let [
+        Op::LoadW {
+            t: stat,
+            n: hero,
+            offset,
+        },
+        Op::MoveRegister { d: 0, m: game },
+        Op::Call,
+        Op::MoveRegister { d: bonus, m: 0 },
+        Op::LoadX {
+            t: index,
+            n: index_game,
+            offset: index_offset,
+        },
+        Op::LoadX {
+            t: count,
+            n: count_game,
+            offset: count_offset,
+        },
+        Op::Compare {
+            n: compared_index,
+            m: compared_count,
+        },
+        Op::Branch { cond: CONDITION_HS },
+        Op::AddRegistersW {
+            d: sum,
+            n: left,
+            m: right,
+        },
+        Op::AddW {
+            d: result,
+            n: source,
+            imm: 8,
+        },
+        ..,
+    ] = tail
+    else {
+        return None;
+    };
+    let stats = offset.checked_sub(16)?;
+    (*hero == root.hero
+        && *game == root.game
+        && (19..=28).contains(game)
+        && (19..=28).contains(stat)
+        && stat != game
+        && *index_game == root.game
+        && *count_game == root.game
+        && *index_offset == root.array[0]
+        && *count_offset == root.array[1]
+        && index != count
+        && [*index, *count]
+            .iter()
+            .all(|reg| ![*game, *stat, *bonus].contains(reg))
+        && bonus != game
+        && bonus != stat
+        && *bonus != 31
+        && index == compared_index
+        && count == compared_count
+        && ((*left == *stat && *right == *bonus) || (*left == *bonus && *right == *stat))
+        && sum == result
+        && sum == source
+        && *sum != 31
+        && stats.is_multiple_of(4)
+        && (0x160..=root.array[3] - 64).contains(&stats))
+    .then_some((stats, 10))
 }
 
 /// `ldr cap, [hero, #name]; cmn cap, #1` tests the name's empty marker.

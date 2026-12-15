@@ -1,3 +1,9 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.2.2
+
+- Restore Find on Azeroth Survivors: Reborn build `6e694918ecd1`: its critical-strike calculation now calls a bonus function before adding the base of 8.
+- Add a build-specific, verified reseal plan for the expanded integrity guard, including its history capture and wrapper routines.
+- Keep rejecting marked processes and unverified guards. Azeroth Survivors support is unchanged.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.2.1
 
 - Restore Find on game 0.8.13 when the guard stores its shadow character through a register offset.
