@@ -643,4 +643,74 @@ mod tests {
         assert_eq!(plan.name, 6528);
         assert_eq!(plan.stats, 7408);
     }
+
+    #[test]
+    fn analyzes_reborn_layout_with_called_critical_strike_bonus() {
+        let crit = [
+            0xaa0003f4, // mov x20, x0
+            ldr_x(0, 0, 0x2160),
+            ldr_x(1, 20, 0x1478),
+            0xeb01001f,
+            0x54001b82,
+            0x4ea11c29, // mov v9.16b, v1.16b
+            0x4ea01c08, // mov v8.16b, v0.16b
+            0xaa0803f3,
+            ldr_x(8, 20, 0x1470),
+            0x52857809,
+            0x9b092008,
+            ldr_w(21, 8, 0x2a80),
+            0xaa1403e0, // mov x0, x20
+            0x97fffdd0, // bl critical strike bonus
+            0xaa0003e8, // mov x8, x0
+            ldr_x(0, 20, 0x2160),
+            ldr_x(1, 20, 0x1478),
+            0xeb01001f,
+            0x540019c2,
+            0x0b0802a8, // add w8, w21, w8
+            0x11002108, // add w8, w8, #8
+        ];
+        let name = [
+            ldr_x(0, 20, 0x2160),
+            ldr_x(1, 20, 0x1478),
+            0xeb01001f,
+            0x54001e82,
+            ldr_x(8, 20, 0x1470),
+            0x52857809,
+            0x9b092008,
+            ldr_x(9, 8, 0x22d8),
+            0xb100053f,
+            0x54000240,
+            ldr_x(22, 8, 0x22e8),
+            0xb40004d6,
+            ldr_x(23, 8, 0x22e0),
+            0xaa1603e0,
+            0x52800021,
+            0x94000000,
+        ];
+        let mut blob = image();
+        for (bytes, word) in blob[0x200..]
+            .chunks_exact_mut(4)
+            .zip(crit.into_iter().chain(name))
+        {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let stop = AtomicBool::new(false);
+        let plan = super::super::analyze(&blob, &stop).unwrap();
+        assert_eq!(plan.array, [0x2160, 0x1478, 0x1470, 0x2bc0]);
+        assert_eq!(plan.name, 0x22d8);
+        assert_eq!(plan.stats, 0x2a70);
+        assert!(plan.guards.contains(&(0x200, blob[0x200..0x254].to_vec())));
+
+        for (index, replacement) in [
+            (13, 0xd503201f), // No bonus call.
+            (14, 0xaa0103e8), // Not the call's return value.
+            (16, ldr_x(1, 20, 0x1480)), // Different array count.
+            (19, 0x0b0902a8), // Sum does not use the bonus.
+        ] {
+            let mut invalid = blob.clone();
+            let offset = 0x200 + index * 4;
+            invalid[offset..offset + 4].copy_from_slice(&replacement.to_le_bytes());
+            assert!(super::super::analyze(&invalid, &stop).is_err());
+        }
+    }
 }
