@@ -702,10 +702,10 @@ mod tests {
         assert!(plan.guards.contains(&(0x200, blob[0x200..0x254].to_vec())));
 
         for (index, replacement) in [
-            (13, 0xd503201f), // No bonus call.
-            (14, 0xaa0103e8), // Not the call's return value.
+            (13, 0xd503201f),           // No bonus call.
+            (14, 0xaa0103e8),           // Not the call's return value.
             (16, ldr_x(1, 20, 0x1480)), // Different array count.
-            (19, 0x0b0902a8), // Sum does not use the bonus.
+            (19, 0x0b0902a8),           // Sum does not use the bonus.
         ] {
             let mut invalid = blob.clone();
             let offset = 0x200 + index * 4;
