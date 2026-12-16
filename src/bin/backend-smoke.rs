@@ -93,14 +93,35 @@ fn main() {
                         })
                         .unwrap_or_else(|| "none".into());
                     println!("probe damage={current}->{target} {integrity}");
-                    if outcome.integrity.as_ref().is_some_and(|observation| {
-                        !observation.new_reward_blocking_fields.is_empty()
-                    }) {
-                        std::process::exit(1);
-                    }
+                    let refreshed = reborn_trainer::hunt::find(&session, &stop);
                     targets.insert("damage", u32::try_from(current).expect("damage fits"));
-                    reborn_trainer::hunt::apply_stats(proof, &targets, &stop)
+                    let restored = reborn_trainer::hunt::apply_stats(proof, &targets, &stop)
                         .expect("restore damage");
+                    assert!(
+                        outcome
+                            .integrity
+                            .as_ref()
+                            .is_none_or(|observation| observation.new_fields.is_empty()),
+                        "integrity changed during the probe"
+                    );
+                    assert!(
+                        restored
+                            .integrity
+                            .as_ref()
+                            .is_none_or(|observation| observation.new_fields.is_empty()),
+                        "integrity changed during restoration"
+                    );
+                    assert_eq!(
+                        refreshed.expect("refind").values.get("damage").copied(),
+                        Some(target),
+                        "damage did not persist after the integrity observation window"
+                    );
+                    let restored_snapshot =
+                        reborn_trainer::hunt::find(&session, &stop).expect("refind restored");
+                    assert_eq!(
+                        restored_snapshot.values.get("damage").copied(),
+                        Some(current)
+                    );
                     println!("restored damage={current}");
                 }
                 Err(error) => {
@@ -264,6 +285,9 @@ fn main() {
                         snapshot.mapped_stats.len(),
                         snapshot.values.len()
                     );
+                    if snapshot.character.is_none() || snapshot.stats.is_none() {
+                        std::process::exit(1);
+                    }
                 }
                 Err(error) => {
                     eprintln!("find failed: {error}");

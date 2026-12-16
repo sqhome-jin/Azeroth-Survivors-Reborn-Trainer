@@ -441,18 +441,36 @@ final class TrainerStore: ObservableObject {
             }
             switch operation {
             case "find":
-                if let snapshot = try? decodePayload(SnapshotDTO.self, from: event.payload) {
+                do {
+                    let snapshot = try decodePayload(SnapshotDTO.self, from: event.payload)
                     buildId = snapshot.build
                     characterName = snapshot.character?.name
                     values = snapshot.values
                     mappedStats = Set(snapshot.mappedStats)
                     if let old = proofId { bridge.releaseProof(old) }
                     proofId = snapshot.proofId
-                    statusMessage = t("Character and stats found.", "已找到角色和属性。")
-                    if applyAfterFind {
+                    if snapshot.character == nil {
+                        applyAfterFind = false
+                        statusMessage = t(
+                            "No live character found. Enter a run and try Find again.",
+                            "未找到当前角色，请进入一局后重新查找。"
+                        )
+                    } else if snapshot.proofId == nil || snapshot.mappedStats.isEmpty || snapshot.values.isEmpty {
+                        applyAfterFind = false
+                        statusMessage = t(
+                            "Character found, but no verified stats are available.",
+                            "已找到角色，但没有可用的已验证属性。"
+                        )
+                    } else if applyAfterFind {
                         applyAfterFind = false
                         applyCheckedTargets()
+                    } else {
+                        statusMessage = t("Character and stats found.", "已找到角色和属性。")
                     }
+                } catch {
+                    applyAfterFind = false
+                    errorMessage = error.localizedDescription
+                    statusMessage = t("Could not read the Find result.", "无法读取查找结果。")
                 }
             case "apply":
                 if let outcome = try? decodePayload(ApplyOutcomeDTO.self, from: event.payload) {

@@ -1,6 +1,12 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.2.3
+
+- Read and write the per-frame encrypted combat stats in Reborn build `6e694918ecd1`, selecting the real player instead of rejecting its zeroed plaintext block.
+- Stop reporting Find/Read success or automatically applying targets when no live character or verified stats were found.
+- Preserve native Guard resealing and rejection of stale runs, shadow copies, and marked processes. Azeroth Survivors support is unchanged.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.2.2
 
-- Restore Find on Azeroth Survivors: Reborn build `6e694918ecd1`: its critical-strike calculation now calls a bonus function before adding the base of 8.
+- Recognize the player-array layout in Azeroth Survivors: Reborn build `6e694918ecd1`: its critical-strike calculation now calls a bonus function before adding the base of 8.
 - Add a build-specific, verified reseal plan for the expanded integrity guard, including its history capture and wrapper routines.
 - Keep rejecting marked processes and unverified guards. Azeroth Survivors support is unchanged.
 

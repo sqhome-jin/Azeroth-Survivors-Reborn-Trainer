@@ -395,6 +395,7 @@ fn discover_identity(raw: &[u8], preferred_offset: Option<usize>) -> Option<(usi
 fn snapshot(
     reader: &Reader,
     plan: &Plan,
+    base: usize,
     game: usize,
     header: &[u8],
 ) -> Result<(usize, Character), RejectReason> {
@@ -432,6 +433,11 @@ fn snapshot(
     let mut raw = vec![0; stride];
     if reader.read(hero, &mut raw).is_err() {
         return Err(RejectReason::BadHeroRead);
+    }
+    if let Some(profile) = stat_profile(plan, base)
+        && stat_fields::decode_combat_block(profile, reader, hero, &mut raw).is_err()
+    {
+        return Err(RejectReason::BadStatsRange);
     }
     // Prefer code-derived stats/name before hard-coded identity/health offsets so a
     // layout shift in the player prefix does not hide a real live character.
@@ -540,6 +546,7 @@ fn try_candidate(
     reader: &Reader,
     plan: &Plan,
     session: &Session,
+    base: usize,
     game: usize,
     header: &[u8],
     seen: &mut BTreeSet<usize>,
@@ -549,7 +556,7 @@ fn try_candidate(
     if !seen.insert(game) {
         return Ok(());
     }
-    match snapshot(reader, plan, game, header) {
+    match snapshot(reader, plan, base, game, header) {
         Ok((address, character)) => {
             if let Some(guard_plan) = plan.guard.reseal_plan()
                 && !integrity::verify_live_run(
@@ -741,6 +748,7 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
                             &reader,
                             &plan,
                             session,
+                            base,
                             game,
                             &raw[offset..offset + 24],
                             &mut seen,
@@ -767,6 +775,7 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
                     &reader,
                     &plan,
                     session,
+                    base,
                     game,
                     &header,
                     &mut seen,
@@ -796,7 +805,7 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
         ),
     );
     let found = found.into_iter().next();
-    let profile = stat_profile(&plan);
+    let profile = stat_profile(&plan, base);
     let (stat_layout, groups) = if let Some(profile) = profile {
         let groups = stat_fields::groups(&reader, base, profile);
         let status = if groups.combat || groups.resource {
@@ -915,8 +924,16 @@ pub struct ApplyOutcome {
     pub integrity: Option<integrity::Observation>,
 }
 
-fn stat_profile(plan: &Plan) -> Option<stat_fields::Profile> {
+fn stat_profile(plan: &Plan, base: usize) -> Option<stat_fields::Profile> {
     match (plan.array, plan.stats) {
+        ([0x2160, 0x1478, 0x1470, 0x2bc0], 0x2a70)
+            if plan.build == integrity::BUILD_6E694918ECD1 =>
+        {
+            Some(stat_fields::Profile::MaskedBlock {
+                stats: plan.stats,
+                key_address: base + 0x0b40_cfa0,
+            })
+        }
         ([4768, 3520, 3512, 6800], 6520) if plan.name == 4880 => {
             Some(stat_fields::Profile::Original)
         }
@@ -950,7 +967,7 @@ impl VerifiedStats {
         }
         let mut header = [0; 24];
         reader.read(self.game + self.plan.array[2] - 8, &mut header)?;
-        let current = snapshot(reader, &self.plan, self.game, &header);
+        let current = snapshot(reader, &self.plan, base, self.game, &header);
         if !current.is_ok_and(|(address, character)| {
             address == self.hero
                 && character.identity == self.identity
@@ -1089,11 +1106,11 @@ pub(crate) fn apply_stats_with_progress(
     if let Some(rogue_proof) = &proof.rogue {
         return rogue::apply_stats(rogue_proof, targets, cancel, notify_waiting);
     }
-    let profile = stat_profile(&proof.plan)
-        .ok_or_else(|| io::Error::other("This build has no verified stat mapping."))?;
     cancelled(cancel)?;
     let reader = Reader::open(&proof.session)?;
     let base = reader.module_base(&proof.session)?;
+    let profile = stat_profile(&proof.plan, base)
+        .ok_or_else(|| io::Error::other("This build has no verified stat mapping."))?;
     if let integrity::GuardSupport::UnsupportedLatch { .. } = &proof.plan.guard {
         return Err(io::Error::other(format!(
             "Build {} has an unverified integrity guard; refusing unsealed stat write to protect run rewards.",
@@ -1283,22 +1300,22 @@ mod tests {
             guards: vec![],
             guard: integrity::GuardSupport::Absent,
         };
-        assert_eq!(stat_profile(&plan), Some(stat_fields::Profile::Original));
+        assert_eq!(stat_profile(&plan, 0), Some(stat_fields::Profile::Original));
         plan.stats += 4;
         assert_eq!(
-            stat_profile(&plan),
+            stat_profile(&plan, 0),
             Some(stat_fields::Profile::Block { stats: 6524 })
         );
         plan.stats = 3;
-        assert_eq!(stat_profile(&plan), None);
+        assert_eq!(stat_profile(&plan, 0), None);
         plan.array = [4928, 3576, 3568, 7648];
         plan.stats = 7368;
-        assert_eq!(stat_profile(&plan), Some(stat_fields::Profile::Current));
+        assert_eq!(stat_profile(&plan, 0), Some(stat_fields::Profile::Current));
         plan.array = [5672, 4144, 4136, 9376];
         plan.name = 6528;
         plan.stats = 7408;
         assert_eq!(
-            stat_profile(&plan),
+            stat_profile(&plan, 0),
             Some(stat_fields::Profile::Block { stats: 7408 })
         );
     }
@@ -1346,6 +1363,90 @@ mod tests {
         assert!(!combat_stats_plausible(&raw, 7408));
         raw[7408 + 8..7408 + 12].copy_from_slice(&25u32.to_le_bytes());
         assert!(combat_stats_plausible(&raw, 7408));
+    }
+
+    #[test]
+    fn finds_sealed_reborn_player_but_rejects_stale_runs_and_guard_shadow() {
+        use std::{collections::hash_map::DefaultHasher, hash::Hasher};
+
+        fn put(raw: &mut [u8], offset: usize, value: u64) {
+            raw[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        fn vector(raw: &mut [u8], offset: usize, pointer: usize) {
+            put(raw, offset, 1);
+            put(raw, offset + 8, pointer as u64);
+            put(raw, offset + 16, 1);
+        }
+
+        let session = crate::process::current_session_for_test();
+        let reader = Reader::open(&session).unwrap();
+        let keys = [0u64; 2];
+        let seed = 42u64;
+        let encoded = (0..14u64)
+            .map(|slot| {
+                let mut hasher = DefaultHasher::new();
+                hasher.write_u64(seed);
+                hasher.write_u64(slot);
+                hasher.finish() ^ (25 + slot)
+            })
+            .collect::<Vec<_>>();
+        let name = b"TestHero";
+        let mut player = vec![0u8; 0x2bc0];
+        put(&mut player, 0xf0, 0x371a_37e5);
+        put(&mut player, 0x100, 350);
+        put(&mut player, 0x110, 350);
+        vector(&mut player, 0x22d8, name.as_ptr() as usize);
+        put(&mut player, 0x22d8, name.len() as u64);
+        put(&mut player, 0x22e8, name.len() as u64);
+        put(&mut player, 0x2ab0, encoded.as_ptr() as u64);
+        put(&mut player, 0x2ab8, encoded.len() as u64);
+        put(&mut player, 0x2ac8, seed);
+        assert!(!combat_stats_plausible(&player, 0x2a70));
+        let shadow = player.clone();
+        let hero = player.as_ptr() as usize;
+        let mut arena = vec![0u8; 0x20000];
+        let run = 0x4000 + 0xa0;
+        put(&mut arena, 0x4000, 1);
+        for offset in [0x1000, run] {
+            put(&mut arena, offset, 1);
+            vector(&mut arena, offset + 0x1468, hero);
+        }
+        let guard = 0x4000 + 0x68d0;
+        put(&mut arena, guard, 1);
+        put(&mut arena, guard + 0xa0, 1);
+        vector(&mut arena, guard + 0xb0, shadow.as_ptr() as usize);
+        vector(&mut arena, guard + 0x1530, shadow.as_ptr() as usize);
+        let plan = Plan {
+            build: integrity::BUILD_6E694918ECD1.into(),
+            array: [0x2160, 0x1478, 0x1470, 0x2bc0],
+            name: 0x22d8,
+            stats: 0x2a70,
+            guards: vec![],
+            guard: integrity::for_build(integrity::BUILD_6E694918ECD1),
+        };
+        let mut seen = BTreeSet::new();
+        let mut found = BTreeMap::new();
+        let mut rejects = RejectCounts::default();
+        for candidate in [0x1000, guard + 0xb0 - 0x1468, run] {
+            try_candidate(
+                &reader,
+                &plan,
+                &session,
+                keys.as_ptr() as usize - 0x0b40_cfa0,
+                arena.as_ptr() as usize + candidate,
+                &arena[candidate + 0x1468..candidate + 0x1480],
+                &mut seen,
+                &mut found,
+                &mut rejects,
+            )
+            .unwrap();
+            if candidate != run {
+                assert!(found.is_empty());
+            }
+        }
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&hero].name, "TestHero");
+        assert_eq!(rejects.bad_stats_range, 0);
     }
 
     #[test]
@@ -1435,6 +1536,7 @@ mod tests {
                 &reader,
                 &plan,
                 &session,
+                0,
                 base_addr + cand_off,
                 header,
                 &mut seen,
@@ -1540,6 +1642,7 @@ mod tests {
                 &reader,
                 &plan,
                 &session,
+                0,
                 base_addr + cand_off,
                 header,
                 &mut seen,
@@ -1607,6 +1710,7 @@ mod tests {
             &reader,
             &plan,
             &session,
+            0,
             base_addr + 0x1000,
             &arena[0x1000 + 4472..0x1000 + 4472 + 24],
             &mut seen,
@@ -1618,6 +1722,7 @@ mod tests {
             &reader,
             &plan,
             &session,
+            0,
             base_addr + 0x4000,
             &arena[0x4000 + 4472..0x4000 + 4472 + 24],
             &mut seen,

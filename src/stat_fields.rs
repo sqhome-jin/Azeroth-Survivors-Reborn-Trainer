@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{process::Reader, stats_ui::STATS};
 
+mod masked;
+
 const COMMON: &[Guard] = &[
     (
         0x6077b10,
@@ -134,6 +136,10 @@ pub enum Profile {
     Block {
         stats: usize,
     },
+    MaskedBlock {
+        stats: usize,
+        key_address: usize,
+    },
 }
 
 // Offsets of the combat stats from the start of the 16-entry stat block. The
@@ -168,6 +174,7 @@ pub struct Field {
     offset: usize,
     kind: Kind,
     resource: bool,
+    masked: Option<(usize, usize, usize)>,
 }
 
 const fn number(key: &'static str, offset: usize, base: u32, resource: bool) -> Field {
@@ -176,6 +183,7 @@ const fn number(key: &'static str, offset: usize, base: u32, resource: bool) -> 
         offset,
         kind: Kind::Number { base },
         resource,
+        masked: None,
     }
 }
 
@@ -193,18 +201,21 @@ pub const FIELDS: [Field; 17] = [
         offset: 0x1880,
         kind: Kind::Echo,
         resource: false,
+        masked: None,
     },
     Field {
         key: "max_health",
         offset: 0x100,
         kind: Kind::MaximumHealth,
         resource: true,
+        masked: None,
     },
     Field {
         key: "health",
         offset: 0xf8,
         kind: Kind::Health,
         resource: true,
+        masked: None,
     },
     number("armor", 0x1994, 0, false),
     number("regen", 0x1998, 0, false),
@@ -225,7 +236,9 @@ pub struct Groups {
 impl Groups {
     pub fn map_field(self, profile: Profile, mut field: Field) -> Option<Field> {
         if field.resource {
-            if !self.resource || matches!(profile, Profile::Block { .. }) {
+            if !self.resource
+                || matches!(profile, Profile::Block { .. } | Profile::MaskedBlock { .. })
+            {
                 return None; // resource offsets are only proven for the two verified layouts
             }
             if profile == Profile::Current && field.key == "rerolls" {
@@ -235,9 +248,12 @@ impl Groups {
             if !self.combat {
                 return None;
             }
-            if let Profile::Block { stats } = profile {
+            if let Profile::Block { stats } | Profile::MaskedBlock { stats, .. } = profile {
                 let (_, relative) = BLOCK_FIELDS.iter().find(|(key, _)| *key == field.key)?;
                 field.offset = stats + relative;
+                if let Profile::MaskedBlock { key_address, .. } = profile {
+                    field.masked = Some((stats + 64, (*relative - 8) / 4, key_address));
+                }
                 return Some(field);
             }
             if profile == Profile::Current {
@@ -277,7 +293,7 @@ fn verified(reader: &Reader, base: usize, guards: &[Guard]) -> bool {
 }
 
 pub fn groups(reader: &Reader, base: usize, profile: Profile) -> Groups {
-    if let Profile::Block { .. } = profile {
+    if matches!(profile, Profile::Block { .. } | Profile::MaskedBlock { .. }) {
         // The stat block was located by code analysis. The combat fields are assumed to keep the verified order.
         return Groups {
             combat: true,
@@ -297,17 +313,53 @@ pub fn groups(reader: &Reader, base: usize, profile: Profile) -> Groups {
     }
 }
 
+pub(crate) fn decode_combat_block(
+    profile: Profile,
+    reader: &Reader,
+    hero: usize,
+    raw: &mut [u8],
+) -> io::Result<()> {
+    let Profile::MaskedBlock { stats, key_address } = profile else {
+        return Ok(());
+    };
+    let offset = stats + 64;
+    let header: [u8; 32] = raw
+        .get(offset..offset + 32)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| io::Error::other("Truncated masked combat block."))?;
+    let Some(storage) = masked::Storage::parse(&header)? else {
+        return Ok(());
+    };
+    let keys = masked::keys(reader, key_address)?;
+    let mut encoded = [0; masked::WORDS * 8];
+    reader.read(storage.location(0, keys)?.0, &mut encoded)?;
+    let mut observed = [0; 32];
+    reader.read(hero + offset, &mut observed)?;
+    if header != observed {
+        return Err(io::Error::other("Masked combat block changed during Read."));
+    }
+    for (slot, word) in encoded.chunks_exact(8).enumerate() {
+        let value = (u64::from_le_bytes(word.try_into().unwrap()) ^ storage.location(slot, keys)?.1)
+            .min(u64::from(u32::MAX)) as u32;
+        let offset = stats + 8 + slot * 4;
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Location {
     pub address: usize,
     width: usize,
     echo: Option<[u8; 32]>,
+    masked: Option<(usize, [u8; 32], u64)>,
 }
 
 #[derive(Clone, Copy)]
 pub struct RawValue {
     bytes: [u8; 8],
     width: usize,
+    xor_mask: u64,
 }
 
 impl RawValue {
@@ -316,11 +368,11 @@ impl RawValue {
     }
 
     fn u32(self) -> u32 {
-        u32::from_le_bytes(self.bytes[..4].try_into().unwrap())
+        self.u64().min(u64::from(u32::MAX)) as u32
     }
 
     fn u64(self) -> u64 {
-        u64::from_le_bytes(self.bytes)
+        u64::from_le_bytes(self.bytes) ^ self.xor_mask
     }
 }
 
@@ -331,6 +383,21 @@ fn word(raw: &[u8], offset: usize) -> usize {
 impl Field {
     pub fn locate(&self, reader: &Reader, hero: usize) -> io::Result<Location> {
         let address = hero + self.offset;
+        let mut masked = None;
+        if let Some((offset, slot, key_address)) = self.masked {
+            let mut raw = [0; 32];
+            reader.read(hero + offset, &mut raw)?;
+            if let Some(storage) = masked::Storage::parse(&raw)? {
+                let (address, mask) = storage.location(slot, masked::keys(reader, key_address)?)?;
+                return Ok(Location {
+                    address,
+                    width: 8,
+                    echo: None,
+                    masked: Some((hero + offset, raw, mask)),
+                });
+            }
+            masked = Some((hero + offset, raw, 0));
+        }
         if !matches!(self.kind, Kind::Echo) {
             let width = if matches!(self.kind, Kind::Health | Kind::MaximumHealth) {
                 8
@@ -341,6 +408,7 @@ impl Field {
                 address,
                 width,
                 echo: None,
+                masked,
             });
         }
         let mut header = [0; 32];
@@ -380,6 +448,7 @@ impl Field {
             address: found.ok_or_else(|| io::Error::other("Waiting for an active Echo effect."))?,
             width: 4,
             echo: Some(header),
+            masked: None,
         })
     }
 
@@ -387,8 +456,18 @@ impl Field {
         let mut raw = RawValue {
             bytes: [0; 8],
             width: location.width,
+            xor_mask: location.masked.map_or(0, |(_, _, mask)| mask),
         };
         reader.read(location.address, &mut raw.bytes[..raw.width])?;
+        if let Some((address, expected, _)) = location.masked {
+            let mut observed = [0; 32];
+            reader.read(address, &mut observed)?;
+            if observed != expected {
+                return Err(io::Error::other(
+                    "Masked stat storage changed. Click Read again.",
+                ));
+            }
+        }
         Ok(raw)
     }
 
@@ -416,8 +495,9 @@ impl Field {
             Kind::Health => return Err(io::Error::other("Maximum health is unavailable.")),
         };
         Ok(RawValue {
-            bytes: native.to_le_bytes(),
+            bytes: (native ^ original.xor_mask).to_le_bytes(),
             width: original.width,
+            xor_mask: original.xor_mask,
         })
     }
 }
@@ -525,6 +605,7 @@ mod tests {
         let raw = RawValue {
             bytes: 3u64.to_le_bytes(),
             width: 4,
+            xor_mask: 0,
         };
         let crit = FIELDS.iter().find(|field| field.key == "crit").unwrap();
         assert_eq!(crit.display(raw), 11);
@@ -539,6 +620,7 @@ mod tests {
         let raw = RawValue {
             bytes: 725u64.to_le_bytes(),
             width: 8,
+            xor_mask: 0,
         };
         let max = FIELDS
             .iter()
@@ -548,5 +630,63 @@ mod tests {
         assert_eq!(max.encode(500, raw, 0).unwrap().u64(), 725);
         assert_eq!(health.encode(0, raw, 750).unwrap().u64(), 750);
         assert!(health.encode(0, raw, 0).is_err());
+    }
+
+    #[test]
+    fn reads_and_encodes_masked_stats_without_writing_the_zeroed_plaintext_slots() {
+        let session = crate::process::current_session_for_test();
+        let reader = Reader::open(&session).unwrap();
+        let keys = [0x1234_5678u64, 0x9abc_def0];
+        let seed = 42;
+        let start = 3;
+        let mut encoded = vec![0u64; masked::WORDS + start];
+        for slot in 0..masked::WORDS {
+            encoded[start + slot] = masked::mask(keys, seed, slot as u64) ^ (25 + slot as u64);
+        }
+        let stats = 0x200;
+        let mut hero = vec![0u8; stats + 96];
+        for (index, word) in [
+            encoded.as_ptr() as u64,
+            encoded.len() as u64,
+            start as u64,
+            seed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = stats + 64 + index * 8;
+            hero[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let profile = Profile::MaskedBlock {
+            stats,
+            key_address: keys.as_ptr() as usize,
+        };
+        let field = Groups {
+            combat: true,
+            resource: false,
+        }
+        .fields(profile)
+        .find(|field| field.key == "crit")
+        .unwrap();
+        let address = hero.as_ptr() as usize;
+        let location = field.locate(&reader, address).unwrap();
+        let before = field.read(&reader, &location).unwrap();
+        assert_eq!(field.display(before), 35);
+        let after = field.encode(70, before, 0).unwrap();
+        encoded[start + 2] = u64::from_le_bytes(after.bytes().try_into().unwrap());
+        assert_eq!(field.display(field.read(&reader, &location).unwrap()), 70);
+        assert!(hero[stats + 8..stats + 64].iter().all(|byte| *byte == 0));
+        let mut decoded = hero.clone();
+        decode_combat_block(profile, &reader, address, &mut decoded).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(decoded[stats + 16..stats + 20].try_into().unwrap()),
+            62
+        );
+        hero[stats + 64 + 24] ^= 1;
+        assert!(field.read(&reader, &location).is_err());
+        hero[stats + 64..stats + 72].fill(0);
+        let plaintext_location = field.locate(&reader, address).unwrap();
+        hero[stats + 64..stats + 72].copy_from_slice(&(encoded.as_ptr() as u64).to_le_bytes());
+        assert!(field.read(&reader, &plaintext_location).is_err());
     }
 }

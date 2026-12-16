@@ -11,7 +11,7 @@ Find your character, read current combat stats, and apply individual targets.
 
 ## Interface
 
-The current source version is **1.2.2**. The Stats page chooses values and targets. The Game page selects the game and confirms its executable and process. The latest release may not include unreleased source changes.
+The current source version is **1.2.3**. The Stats page chooses values and targets. The Game page selects the game and confirms its executable and process. The latest release may not include unreleased source changes.
 
 ![Stats page: enable stats and set targets](docs/screenshots/stats-en.png)
 
@@ -24,7 +24,7 @@ The current source version is **1.2.2**. The Stats page chooses values and targe
 
 **Find** analyses the selected game executable and locates the current character and stats in memory. Each game has its own discovery and write pipeline.
 
-Version 1.2.2 fixes `Player array unavailable` after newer Reborn code added a critical-strike bonus call, and adds a separately verified Guard layout for `6e694918ecd1`. Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first. Unverified guards still refuse writes.
+Version 1.2.3 supports newer Reborn's critical-strike bonus call and per-frame encrypted stats, decoding reads and preserving the encrypted format on writes. This fixes `Player array unavailable` and rejection of the real player. Success is reported only when a character and verified stats are found. Build `6e694918ecd1` uses a separately verified Guard layout: Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first. Unverified guards still refuse writes.
 
 ## Stats you can change
 
@@ -97,6 +97,10 @@ The trainer checks GitHub when it starts. When an update is available, open the
 GitHub release page from the banner and download the new zip.
 
 ## Repository
+
+### Development and releases
+
+Follow the [local test gate](AGENTS.md#local-test-gate): validate and package locally, then give the user the zip from `dist/` for manual testing. Commit and push to `origin/main` only after explicit confirmation that testing passed. GitHub Actions then rebuilds, tests, and publishes the release.
 
 - `src/` contains the Rust backend: process access, hunt/apply, settings, logging, and the C ABI.
 - `macos/Trainer/` contains the SwiftUI host. Build with `./macos/build-app.sh`.
