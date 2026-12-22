@@ -144,13 +144,14 @@ pub enum Profile {
 
 // Offsets of the combat stats from the start of the 16-entry stat block. The
 // same positions hold in both verified layouts.
-const BLOCK_FIELDS: [(&str, usize); 11] = [
+const BLOCK_FIELDS: [(&str, usize); 12] = [
     ("damage", 8),
     ("crit", 16),
     ("crit_damage", 20),
     ("speed", 24),
     ("armor", 28),
     ("regen", 32),
+    ("xp_bonus", 40),
     ("pickup", 44),
     ("gold_bonus", 48),
     ("area", 52),
@@ -189,7 +190,7 @@ const fn number(key: &'static str, offset: usize, base: u32, resource: bool) -> 
 
 // The named-stat and resource proofs were verified by the v0.9.19 mapper
 // against game build ab1d6c071b56. Each group rechecks its live instruction bytes.
-pub const FIELDS: [Field; 17] = [
+pub const FIELDS: [Field; 18] = [
     number("damage", 0x1980, 0, false),
     number("crit", 0x1988, 8, false),
     number("crit_damage", 0x198c, 50, false),
@@ -219,6 +220,7 @@ pub const FIELDS: [Field; 17] = [
     },
     number("armor", 0x1994, 0, false),
     number("regen", 0x1998, 0, false),
+    number("xp_bonus", 0, 0, false),
     number("speed", 0x1990, 0, false),
     number("pickup", 0x19a4, 0, false),
     number("gold_bonus", 0x19a8, 0, false),
@@ -246,6 +248,11 @@ impl Groups {
             }
         } else {
             if !self.combat {
+                return None;
+            }
+            if field.key == "xp_bonus"
+                && !matches!(profile, Profile::Block { .. } | Profile::MaskedBlock { .. })
+            {
                 return None;
             }
             if let Profile::Block { stats } | Profile::MaskedBlock { stats, .. } = profile {
@@ -553,16 +560,24 @@ mod tests {
         };
         let original: Vec<_> = combat
             .fields(Profile::Original)
-            .filter(|field| BLOCK_FIELDS.iter().any(|(key, _)| *key == field.key))
+            .filter(|field| {
+                BLOCK_FIELDS
+                    .iter()
+                    .any(|(key, _)| *key == field.key && *key != "xp_bonus")
+            })
             .map(|field| (field.key, field.offset - 6520))
             .collect();
-        assert_eq!(original.len(), BLOCK_FIELDS.len());
+        assert_eq!(original.len(), BLOCK_FIELDS.len() - 1);
         let block: Vec<_> = combat
             .fields(Profile::Block { stats: 6520 })
             .map(|field| (field.key, field.offset - 6520))
             .collect();
         assert_eq!(block.len(), BLOCK_FIELDS.len());
-        for (key, offset) in &block {
+        for (key, offset) in &block
+            .iter()
+            .filter(|(key, _)| *key != "xp_bonus")
+            .collect::<Vec<_>>()
+        {
             assert!(
                 original.contains(&(*key, *offset)),
                 "{key} differs from the verified layout"
@@ -578,6 +593,24 @@ mod tests {
                 "{key} differs from Current"
             );
         }
+    }
+
+    #[test]
+    fn block_profiles_map_experience_gain_without_exposing_unverified_layouts() {
+        let combat = Groups {
+            combat: true,
+            resource: false,
+        };
+        let experience = combat
+            .fields(Profile::Block { stats: 0x2ea0 })
+            .find(|field| field.key == "xp_bonus")
+            .expect("block profile must expose experience gain");
+        assert_eq!(experience.offset, 0x2ec8);
+        assert!(
+            combat
+                .fields(Profile::Current)
+                .all(|field| field.key != "xp_bonus")
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ macro_rules! stat {
     };
 }
 
-pub const STATS: [Stat; 17] = [
+pub const STATS: [Stat; 18] = [
     stat!("damage", "Damage bonus", "伤害加成", 0, 9999, true),
     stat!("crit", "Critical strike", "暴击率", 8, 100, true),
     stat!(
@@ -54,6 +54,14 @@ pub const STATS: [Stat; 17] = [
         0,
         9999,
         false
+    ),
+    stat!(
+        "xp_bonus",
+        "Experience gain bonus",
+        "经验获取加成",
+        0,
+        9999,
+        true
     ),
     stat!(
         "speed",

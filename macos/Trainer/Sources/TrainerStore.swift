@@ -15,6 +15,7 @@ final class TrainerStore: ObservableObject {
     @Published var draftTarget: String = ""
     @Published var values: [String: UInt64] = [:]
     @Published var mappedStats: Set<String> = []
+    @Published var writeSupported = false
     @Published var proofId: UInt64?
     @Published var characterName: String?
     @Published var buildId: String?
@@ -131,6 +132,7 @@ final class TrainerStore: ObservableObject {
         gameRunning = false
         values = [:]
         mappedStats = []
+        writeSupported = false
         characterName = nil
         buildId = nil
         integrityObservation = nil
@@ -166,7 +168,7 @@ final class TrainerStore: ObservableObject {
             settings.enabledStats.removeAll { $0 == key }
         }
         persistSettings()
-        if enabled, proofId != nil, mappedStats.contains(key), busyOperation == nil {
+        if enabled, writeSupported, proofId != nil, mappedStats.contains(key), busyOperation == nil {
             applyCheckedTargets(keys: [key])
         }
     }
@@ -283,6 +285,13 @@ final class TrainerStore: ObservableObject {
             statusMessage = t("Find a character first.", "请先查找角色。")
             return
         }
+        guard writeSupported else {
+            statusMessage = t(
+                "Stats can be read, but applying changes is disabled because this build's integrity guard is unverified.",
+                "可以读取属性，但此版本的完整性保护尚未验证，已禁用属性修改。"
+            )
+            return
+        }
         let keys = keys ?? settings.enabledStats.filter { mappedStats.contains($0) }
         var targets: [String: UInt32] = [:]
         for key in keys {
@@ -393,6 +402,7 @@ final class TrainerStore: ObservableObject {
         values = [:]
         integrityObservation = nil
         mappedStats = []
+        writeSupported = false
         characterName = nil
         buildId = nil
     }
@@ -447,6 +457,7 @@ final class TrainerStore: ObservableObject {
                     characterName = snapshot.character?.name
                     values = snapshot.values
                     mappedStats = Set(snapshot.mappedStats)
+                    writeSupported = snapshot.writeSupported
                     if let old = proofId { bridge.releaseProof(old) }
                     proofId = snapshot.proofId
                     if snapshot.character == nil {
@@ -460,6 +471,12 @@ final class TrainerStore: ObservableObject {
                         statusMessage = t(
                             "Character found, but no verified stats are available.",
                             "已找到角色，但没有可用的已验证属性。"
+                        )
+                    } else if !snapshot.writeSupported {
+                        applyAfterFind = false
+                        statusMessage = t(
+                            "Character and stats found. This build is read-only because its integrity guard is unverified.",
+                            "已找到角色和属性。由于此版本的完整性保护尚未验证，目前仅支持读取。"
                         )
                     } else if applyAfterFind {
                         applyAfterFind = false

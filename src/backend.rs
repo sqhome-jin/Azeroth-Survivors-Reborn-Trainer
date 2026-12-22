@@ -520,6 +520,7 @@ fn snapshot_dto(snapshot: &hunt::Snapshot, proof_id: Option<u64>) -> Value {
         "statLayout": layout,
         "mappedStats": snapshot.mapped_stats.iter().copied().collect::<Vec<_>>(),
         "values": snapshot.values,
+        "writeSupported": snapshot.stats.as_ref().is_some_and(hunt::VerifiedStats::write_supported),
         "proofId": proof_id,
     })
 }
@@ -574,13 +575,27 @@ mod tests {
         let Value::Array(stats) = backend.stats_metadata(false) else {
             panic!("expected array");
         };
-        assert_eq!(stats.len(), 17);
+        assert_eq!(stats.len(), 18);
         assert_eq!(stats[0]["key"], "damage");
+        assert!(stats.iter().any(|stat| stat["key"] == "xp_bonus"));
     }
 
     #[test]
     fn parse_targets_rejects_unknown_keys() {
         let value = serde_json::json!({"nope": 1});
         assert!(parse_targets(&value).is_err());
+    }
+
+    #[test]
+    fn snapshot_exposes_write_capability() {
+        let snapshot = hunt::Snapshot {
+            build: "test".into(),
+            character: None,
+            stats: None,
+            values: hunt::Values::new(),
+            stat_layout: hunt::MatchStatus::DifferentLayout,
+            mapped_stats: Default::default(),
+        };
+        assert_eq!(snapshot_dto(&snapshot, None)["writeSupported"], false);
     }
 }

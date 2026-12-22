@@ -18,17 +18,20 @@ use mach2::{
         EXC_MASK_ARITHMETIC, EXC_MASK_BAD_ACCESS, EXC_MASK_BAD_INSTRUCTION, EXC_MASK_BREAKPOINT,
         EXC_MASK_CRASH, EXCEPTION_DEFAULT, MACH_EXCEPTION_CODES,
     },
-    kern_return::{KERN_FAILURE, KERN_PROTECTION_FAILURE, KERN_SUCCESS, kern_return_t},
+    kern_return::{
+        KERN_FAILURE, KERN_PROTECTION_FAILURE, KERN_SUCCESS, KERN_TERMINATED, kern_return_t,
+    },
     mach_port::{
         mach_port_allocate, mach_port_deallocate, mach_port_destroy, mach_port_insert_right,
     },
     message::{
-        MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, MACH_RCV_TIMED_OUT, MACH_RCV_TIMEOUT, mach_msg,
-        mach_msg_destroy, mach_msg_header_t, mach_msg_type_number_t,
+        MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, MACH_RCV_TIMED_OUT, MACH_RCV_TIMEOUT,
+        MACH_SEND_INVALID_DEST, mach_msg, mach_msg_destroy, mach_msg_header_t,
+        mach_msg_type_number_t,
     },
     port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t},
     structs::arm_thread_state64_t,
-    task::task_threads,
+    task::{task_suspend, task_threads},
     thread_act::{
         thread_get_state, thread_resume, thread_set_exception_ports, thread_set_state,
         thread_suspend,
@@ -379,6 +382,31 @@ pub fn stop(session: &Session) -> io::Result<()> {
     Ok(())
 }
 
+fn isolate_task(task: &Task, session: &Session) -> io::Result<()> {
+    let code = unsafe { task_suspend(task.port) };
+    if code != KERN_SUCCESS {
+        return Err(mach_error(code, "Pausing the game task failed"));
+    }
+    if identity(session.pid, session.target)? != *session {
+        return Err(io::Error::other("Game process identity changed."));
+    }
+    if unsafe { libc::kill(session.pid as i32, libc::SIGSTOP) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn isolated_error(task: &Task, session: &Session, error: io::Error) -> io::Error {
+    match isolate_task(task, session) {
+        Ok(()) => io::Error::other(format!(
+            "Game helper failed: {error}. The game was paused; quit and restart it."
+        )),
+        Err(isolation) => io::Error::other(format!(
+            "Game helper failed: {error}. Pausing the game failed: {isolation}. Quit the game immediately."
+        )),
+    }
+}
+
 pub struct Reader(Task);
 
 impl Reader {
@@ -518,6 +546,31 @@ impl Reader {
             (result, Ok(())) => result,
             (_, Err(error)) => Err(error),
         }
+    }
+
+    pub(crate) fn remote_pthread(
+        &self,
+        session: &Session,
+        return_pc: usize,
+        idle_pc: usize,
+    ) -> io::Result<RemoteCalls<'_>> {
+        RemoteCalls::guarded_pthread(&self.0, session, return_pc, idle_pc)
+    }
+
+    pub(crate) fn isolate(&self, session: &Session) -> io::Result<()> {
+        isolate_task(&self.0, session)
+    }
+
+    pub(crate) fn ensure_running(&self, session: &Session) -> io::Result<()> {
+        if identity(session.pid, session.target)? != *session {
+            return Err(io::Error::other("Game process identity changed."));
+        }
+        if bsd_info(session.pid)?.pbi_status == libc::SSTOP {
+            return Err(io::Error::other(
+                "The game is paused at the process level. Quit and restart it before applying stats.",
+            ));
+        }
+        Ok(())
     }
 
     pub fn stacks(&self, session: &Session) -> io::Result<Vec<Range<usize>>> {
@@ -813,6 +866,138 @@ impl<'a> RemoteCalls<'a> {
         Ok(calls)
     }
 
+    fn guarded_pthread(
+        task: &'a Task,
+        session: &Session,
+        return_pc: usize,
+        idle_pc: usize,
+    ) -> io::Result<Self> {
+        let mut bootstrap = Self::bare(task, return_pc)?;
+        let out = bootstrap.stack.address as usize;
+        let result = match bootstrap.call_args(
+            pthread_create_from_mach_thread as *const () as usize,
+            [out, 0, idle_pc, 0],
+        ) {
+            Ok(result) => result as u32,
+            Err(error) => {
+                let error = isolated_error(task, session, error);
+                std::mem::forget(bootstrap);
+                return Err(error);
+            }
+        };
+        if result != 0 {
+            return Err(io::Error::other(format!(
+                "Creating a game pthread failed ({result})."
+            )));
+        }
+        let mut bytes = [0u8; 8];
+        if let Err(error) = task.read(out, &mut bytes) {
+            let error = isolated_error(task, session, error);
+            std::mem::forget(bootstrap);
+            return Err(error);
+        }
+        let thread = usize::from_le_bytes(bytes);
+        let port = match find_idle_thread(task.port, idle_pc, bootstrap.helper.0) {
+            Ok(port) => port,
+            Err(error) => {
+                let error = isolated_error(task, session, error);
+                std::mem::forget(bootstrap);
+                return Err(error);
+            }
+        };
+        let helper = HelperThread(port);
+        let code = unsafe { thread_suspend(helper.0) };
+        if code != KERN_SUCCESS {
+            let error = isolated_error(
+                task,
+                session,
+                mach_error(code, "Preparing the game pthread failed"),
+            );
+            std::mem::forget(helper);
+            std::mem::forget(bootstrap);
+            return Err(error);
+        }
+        let stack = match RemoteStack::allocate(task.port) {
+            Ok(stack) => stack,
+            Err(error) => {
+                let error = isolated_error(task, session, error);
+                std::mem::forget(helper);
+                std::mem::forget(bootstrap);
+                return Err(error);
+            }
+        };
+        let mut calls = match Self::from_helper(task, helper, stack, return_pc, true) {
+            Ok(calls) => calls,
+            Err(error) => {
+                let error = isolated_error(task, session, error);
+                std::mem::forget(bootstrap);
+                return Err(error);
+            }
+        };
+        match calls.call(libc::pthread_detach as *const () as usize, thread, 0) {
+            Ok(0) => Ok(calls),
+            result => {
+                let error = match result {
+                    Ok(code) => {
+                        io::Error::other(format!("Detaching the game pthread failed ({code})."))
+                    }
+                    Err(error) => error,
+                };
+                let error = isolated_error(task, session, error);
+                std::mem::forget(calls);
+                std::mem::forget(bootstrap);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn thread_port(&self) -> mach_port_t {
+        self.helper.0
+    }
+
+    fn exit_pthread(&mut self) -> io::Result<()> {
+        self.start(libc::pthread_exit as *const () as usize, [0; 4])?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut state = arm_thread_state64_t::new();
+            let mut count = arm_thread_state64_t::count();
+            let code = unsafe {
+                thread_get_state(
+                    self.helper.0,
+                    ARM_THREAD_STATE64,
+                    (&mut state as *mut arm_thread_state64_t).cast(),
+                    &mut count,
+                )
+            };
+            if code == KERN_TERMINATED || code == MACH_SEND_INVALID_DEST {
+                return Ok(());
+            }
+            if code != KERN_SUCCESS {
+                return Err(mach_error(code, "Checking game pthread exit failed"));
+            }
+            if self.exceptions.pending()? {
+                return Err(io::Error::other("The game pthread faulted during exit."));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The game pthread did not exit.",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(crate) fn finish_guarded(mut self, session: &Session) -> io::Result<()> {
+        self.pthread = false;
+        if let Err(error) = self.exit_pthread() {
+            let error = isolated_error(self._task, session, error);
+            std::mem::forget(self);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn start(&mut self, function: usize, args: [usize; 4]) -> io::Result<()> {
         let mut state = arm_thread_state64_t::new();
         for (register, arg) in state.__x.iter_mut().zip(args) {
@@ -1044,27 +1229,70 @@ pub struct FrozenThreads<'a> {
 
 impl<'a> FrozenThreads<'a> {
     pub fn acquire(session: &Session, reader: &'a Reader) -> io::Result<Self> {
+        Self::acquire_inner(session, reader, None)
+    }
+
+    pub(crate) fn acquire_excluding(
+        session: &Session,
+        reader: &'a Reader,
+        excluded: &RemoteCalls<'_>,
+    ) -> io::Result<Self> {
+        Self::acquire_inner(session, reader, Some(excluded.thread_port()))
+    }
+
+    fn acquire_inner(
+        session: &Session,
+        reader: &'a Reader,
+        excluded: Option<mach_port_t>,
+    ) -> io::Result<Self> {
         if identity(session.pid, session.target)? != *session {
             return Err(io::Error::other("Game process identity changed."));
         }
-        let mut threads = list_thread_ports(reader.0.port)?;
-        let mut suspended = Vec::with_capacity(threads.len());
-        while let Some(thread) = threads.pop() {
-            let code = unsafe { thread_suspend(thread) };
-            if code != KERN_SUCCESS {
-                for held in suspended.drain(..) {
-                    unsafe {
-                        thread_resume(held);
-                        mach_port_deallocate(mach_task_self(), held);
+        let mut suspended = Vec::new();
+        loop {
+            let threads = match list_thread_ports(reader.0.port) {
+                Ok(threads) => threads,
+                Err(error) => {
+                    for held in suspended.drain(..) {
+                        unsafe {
+                            thread_resume(held);
+                            mach_port_deallocate(mach_task_self(), held);
+                        }
                     }
+                    return Err(error);
                 }
-                unsafe { mach_port_deallocate(mach_task_self(), thread) };
-                for thread in threads {
+            };
+            let mut discovered = false;
+            let mut threads = threads;
+            while let Some(thread) = threads.pop() {
+                if excluded == Some(thread) || suspended.contains(&thread) {
                     unsafe { mach_port_deallocate(mach_task_self(), thread) };
+                    continue;
                 }
-                return Err(mach_error(code, "Suspending game threads failed"));
+                let code = unsafe { thread_suspend(thread) };
+                if code == KERN_TERMINATED || code == MACH_SEND_INVALID_DEST {
+                    unsafe { mach_port_deallocate(mach_task_self(), thread) };
+                    continue;
+                }
+                if code != KERN_SUCCESS {
+                    for held in suspended.drain(..) {
+                        unsafe {
+                            thread_resume(held);
+                            mach_port_deallocate(mach_task_self(), held);
+                        }
+                    }
+                    unsafe { mach_port_deallocate(mach_task_self(), thread) };
+                    for remaining in threads {
+                        unsafe { mach_port_deallocate(mach_task_self(), remaining) };
+                    }
+                    return Err(mach_error(code, "Suspending game threads failed"));
+                }
+                suspended.push(thread);
+                discovered = true;
             }
-            suspended.push(thread);
+            if !discovered {
+                break;
+            }
         }
         Ok(Self {
             reader,
@@ -1072,7 +1300,7 @@ impl<'a> FrozenThreads<'a> {
         })
     }
 
-    pub fn any_execution_addr(&self, predicate: impl Fn(usize) -> bool) -> bool {
+    pub fn any_execution_addr(&self, predicate: impl Fn(usize) -> bool) -> io::Result<bool> {
         for &thread in &self.threads {
             let mut state = arm_thread_state64_t::new();
             let mut count = arm_thread_state64_t::count();
@@ -1084,13 +1312,17 @@ impl<'a> FrozenThreads<'a> {
                     &mut count,
                 )
             };
-            if code == KERN_SUCCESS
-                && (predicate(state.__pc as usize) || predicate(state.__lr as usize))
-            {
-                return true;
+            if code != KERN_SUCCESS {
+                return Err(mach_error(
+                    code,
+                    "Reading suspended game thread state failed",
+                ));
+            }
+            if predicate(state.__pc as usize) || predicate(state.__lr as usize) {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 }
 
@@ -1228,8 +1460,38 @@ mod tests {
         std::arch::naked_asm!("2:", "b 2b")
     }
 
+    #[unsafe(naked)]
+    unsafe extern "C" fn trainer_remote_exit_idle() {
+        std::arch::naked_asm!("2:", "b 2b")
+    }
+
     unsafe extern "C" fn trainer_try_lock(mutex: usize) -> usize {
         usize::from(unsafe { libc::pthread_mutex_trylock(mutex as *mut _) } == 0)
+    }
+
+    #[test]
+    fn inaccessible_thread_state_is_not_a_safe_guard_boundary() {
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
+        let reader = Reader::open(&session).unwrap();
+        let frozen = FrozenThreads {
+            reader: &reader,
+            threads: vec![MACH_PORT_NULL],
+        };
+        assert!(frozen.any_execution_addr(|_| false).is_err());
+    }
+
+    #[test]
+    fn guarded_pthread_exit_is_observed() {
+        let session = identity(std::process::id(), GameTarget::Reborn).unwrap();
+        let reader = Reader::open(&session).unwrap();
+        let mut calls = RemoteCalls::pthread(
+            &reader.0,
+            trainer_remote_halt as *const () as usize,
+            trainer_remote_exit_idle as *const () as usize,
+        )
+        .unwrap();
+        calls.pthread = false;
+        calls.exit_pthread().unwrap();
     }
 
     #[test]

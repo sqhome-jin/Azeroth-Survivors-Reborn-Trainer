@@ -13,6 +13,22 @@ pub const BUILD_085: &str = "9bef919bebf6";
 pub const BUILD_0810: &str = "ac671fe5e171";
 pub const BUILD_0813: &str = "bb5a192735b3";
 pub const BUILD_6E694918ECD1: &str = "6e694918ecd1";
+pub const BUILD_5D717F80DF5F: &str = "5d717f80df5f";
+pub const SHA256_5D717F80DF5F: &str =
+    "5d717f80df5fd630f053991d03714badd7c0a35819774e5944b397edfb615889";
+pub const BUILD_FC52CE1EC9F8: &str = "fc52ce1ec9f8";
+pub const SHA256_FC52CE1EC9F8: &str =
+    "fc52ce1ec9f80720a093a4debcc6f5cc2c061f7e8af43dbed1011de522cee417";
+pub const BUILD_82B2B36BB44D: &str = "82b2b36bb44d";
+pub const SHA256_82B2B36BB44D: &str =
+    "82b2b36bb44d7fad4d6341dd9c4ad9f7103ddc61d56fc89c5034731aa9a25553";
+
+pub const TAMPER_LATCH_RVA_5D717F80DF5F: usize = 0x0b4b_b1d4;
+pub const GUARD_CHECK_RVA_5D717F80DF5F: usize = 0x068d_95bc;
+pub const GUARD_HIDE_RVA_5D717F80DF5F: usize = 0x068d_8c74;
+pub const GUARD_IDLE_RVA_5D717F80DF5F: usize = 0x0583_a298;
+pub const SEAL_RVA_5D717F80DF5F: usize = 0x068d_9138;
+pub const SEAL_RETURN_RVA_5D717F80DF5F: usize = 0x068d_9514;
 
 const TAMPER_LATCH_RVA_085: usize = 0x0b5a_223c;
 pub const GUARD_OFFSET_085: usize = 0x30;
@@ -102,6 +118,177 @@ pub struct IntegrityPlan {
     pub critical_ranges: Vec<Range<usize>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GuardLifecycle {
+    pub check_rva: usize,
+    pub hide_rva: usize,
+    pub idle_rva: usize,
+    pub code_ranges: Vec<Range<usize>>,
+}
+
+pub(crate) fn guard_lifecycle(build: &str) -> Option<GuardLifecycle> {
+    let (plan, check_rva, hide_rva, idle_rva) = match build {
+        BUILD_5D717F80DF5F => (
+            plan_5d717f80df5f(),
+            GUARD_CHECK_RVA_5D717F80DF5F,
+            GUARD_HIDE_RVA_5D717F80DF5F,
+            GUARD_IDLE_RVA_5D717F80DF5F,
+        ),
+        BUILD_FC52CE1EC9F8 => (plan_fc52ce1ec9f8(), 0x06a7_7ccc, 0x06a7_7384, 0x0583_9824),
+        BUILD_82B2B36BB44D => (plan_82b2b36bb44d(), 0x0581_67cc, 0x0581_5e6c, 0x04ff_6390),
+        _ => return None,
+    };
+    Some(GuardLifecycle {
+        check_rva,
+        hide_rva,
+        idle_rva,
+        code_ranges: plan.critical_ranges,
+    })
+}
+
+pub(crate) fn plan_82b2b36bb44d() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: 0x0919_a060,
+        seal_rva: 0x0581_632c,
+        seal_return_rva: 0x0581_6724,
+        session_guard_offset: 0x69c0,
+        session_run_offset: 0xa0,
+        session_mode: SessionMode::PairAt { offset: 0 },
+        twin_armed_offset: 0xa8,
+        twin_vec_offset: 0xb8,
+        twin_mirror_offset: 0x1a08,
+        twin_selected_offset: 0x2280,
+        player_identity_offset: Some(0x108),
+        critical_ranges: vec![
+            0x04e7_8720..0x04e7_87e8,
+            0x04e7_880c..0x04e7_8b00,
+            0x0581_57ec..0x0581_7000,
+        ],
+    }
+}
+
+pub(crate) fn plan_fc52ce1ec9f8() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: 0x0b56_b290,
+        seal_rva: 0x06a7_7848,
+        seal_return_rva: 0x06a7_7c24,
+        session_guard_offset: 0x6960,
+        session_run_offset: 0xa0,
+        session_mode: SessionMode::PairAt { offset: 0 },
+        twin_armed_offset: 0xa0,
+        twin_vec_offset: 0xb0,
+        twin_mirror_offset: 0x19e0,
+        twin_selected_offset: 0x2258,
+        player_identity_offset: Some(0x108),
+        critical_ranges: vec![
+            0x050f_0d8c..0x050f_0f40,
+            0x0583_93d8..0x0583_9880,
+            0x062a_3f78..0x062a_5b1c,
+            0x0674_ca60..0x0674_d05c,
+            0x067c_70f0..0x067c_71f8,
+            0x068c_dbb0..0x068c_dce8,
+            0x0691_190c..0x0691_19c8,
+            0x06a2_6dd4..0x06a2_6e44,
+            0x06a5_b0f0..0x06a5_b288,
+            0x06a5_ddac..0x06a5_e430,
+            0x06a7_7384..0x06a7_8524,
+            0x06a7_8948..0x06a7_8cd0,
+            0x06a7_de54..0x06a7_e02c,
+            0x06a8_286c..0x06a8_5038,
+            0x06a8_b3a8..0x06a8_b590,
+            0x06a9_0d1c..0x06a9_0e60,
+            0x0713_26b4..0x0713_26f0,
+            0x0714_3830..0x0714_3848,
+            0x0716_aecc..0x0716_aee4,
+            0x0716_aee4..0x0716_aef8,
+            0x0738_ed8c..0x0738_edc4,
+            0x0738_eefc..0x0738_ef24,
+            0x0742_404c..0x0742_407c,
+            0x0742_411c..0x0742_4154,
+            0x0743_f6ec..0x0743_f784,
+            0x0744_03f0..0x0744_0458,
+            0x0744_1428..0x0744_14d8,
+            0x0745_aee8..0x0745_af98,
+            0x0745_b170..0x0745_b1dc,
+        ],
+    }
+}
+
+pub(crate) fn plan_5d717f80df5f() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: TAMPER_LATCH_RVA_5D717F80DF5F,
+        seal_rva: SEAL_RVA_5D717F80DF5F,
+        seal_return_rva: SEAL_RETURN_RVA_5D717F80DF5F,
+        session_guard_offset: 0x68c0,
+        session_run_offset: 0x1c8,
+        session_mode: SessionMode::PairAt { offset: 0 },
+        twin_armed_offset: 0xa0,
+        twin_vec_offset: 0xb0,
+        twin_mirror_offset: 0x1520,
+        twin_selected_offset: 0x2218,
+        player_identity_offset: Some(0xf0),
+        critical_ranges: vec![
+            0x050f_15c8..0x050f_177c,
+            0x0583_9e4c..0x0583_a2f4,
+            0x0628_c418..0x0628_c4e0,
+            0x0628_c504..0x0628_dfbc,
+            0x0672_47c0..0x0672_4dbc,
+            0x0679_d1dc..0x0679_d2e4,
+            0x0687_2e18..0x0687_2e88,
+            0x068d_7658..0x068d_77f0,
+            0x068d_8508..0x068d_8b90,
+            0x068d_8c74..0x068d_a19c,
+            0x068e_cc14..0x068e_e600,
+            0x068f_3dcc..0x068f_3fb4,
+            0x0692_6658..0x0692_6790,
+            0x06a5_86b4..0x06a6_54cc,
+            0x06a6_8668..0x06a6_8840,
+            0x06bd_022c..0x06bd_0374,
+            0x070e_2f34..0x070e_2f70,
+            0x070f_3fc8..0x070f_3fe4,
+            0x070f_40b0..0x070f_40c8,
+            0x070f_416c..0x070f_4180,
+            0x0711_b764..0x0711_b778,
+            0x0734_0864..0x0734_089c,
+            0x0734_09d4..0x0734_09fc,
+            0x073e_a7b8..0x073e_a850,
+            0x073e_ac28..0x073e_ac90,
+            0x073e_bd30..0x073e_bde0,
+            0x073e_c4bc..0x073e_c51c,
+            0x073e_c608..0x073e_c640,
+            0x0740_ab60..0x0740_ac10,
+            0x0740_ade8..0x0740_ae54,
+        ],
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LiveRunLayout {
+    pub session_guard_offset: usize,
+    pub session_run_offset: usize,
+    pub session_mode: SessionMode,
+    pub twin_armed_offset: usize,
+    pub twin_vec_offset: usize,
+    pub twin_mirror_offset: usize,
+    pub twin_selected_offset: usize,
+    pub player_identity_offset: Option<usize>,
+}
+
+impl From<&IntegrityPlan> for LiveRunLayout {
+    fn from(plan: &IntegrityPlan) -> Self {
+        Self {
+            session_guard_offset: plan.session_guard_offset,
+            session_run_offset: plan.session_run_offset,
+            session_mode: plan.session_mode,
+            twin_armed_offset: plan.twin_armed_offset,
+            twin_vec_offset: plan.twin_vec_offset,
+            twin_mirror_offset: plan.twin_mirror_offset,
+            twin_selected_offset: plan.twin_selected_offset,
+            player_identity_offset: plan.player_identity_offset,
+        }
+    }
+}
+
 /// Classification of a game binary's tamper-guard behavior.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuardSupport {
@@ -109,23 +296,29 @@ pub enum GuardSupport {
     Absent,
     /// Builds with a verified `Guard::seal` + `Session` reseal plan.
     Reseal(IntegrityPlan),
+    /// Builds requiring check, write, seal, and hide as one transaction.
+    Lifecycle(IntegrityPlan),
     /// Fail-closed: `__text` contains a sticky tamper latch, but `Guard::seal`
     /// or `Session` offsets were not proven. Never perform unsealed writes.
     UnsupportedLatch { tamper_latch_rva: usize },
 }
 
 impl GuardSupport {
+    pub fn supports_reseal(&self) -> bool {
+        matches!(self, Self::Reseal(_) | Self::Lifecycle(_))
+    }
+
     pub fn reseal_plan(&self) -> Option<&IntegrityPlan> {
         match self {
             Self::Reseal(plan) => Some(plan),
-            Self::Absent | Self::UnsupportedLatch { .. } => None,
+            Self::Absent | Self::Lifecycle(_) | Self::UnsupportedLatch { .. } => None,
         }
     }
 
     pub fn tamper_latch_rva(&self) -> Option<usize> {
         match self {
             Self::Absent => None,
-            Self::Reseal(plan) => Some(plan.tamper_latch_rva),
+            Self::Reseal(plan) | Self::Lifecycle(plan) => Some(plan.tamper_latch_rva),
             Self::UnsupportedLatch { tamper_latch_rva } => Some(*tamper_latch_rva),
         }
     }
@@ -210,6 +403,9 @@ pub fn for_build(build: &str) -> GuardSupport {
         BUILD_0810 => GuardSupport::Reseal(plan_0810()),
         BUILD_0813 => GuardSupport::Reseal(plan_0813()),
         BUILD_6E694918ECD1 => GuardSupport::Reseal(plan_6e694918ecd1()),
+        BUILD_5D717F80DF5F => GuardSupport::Lifecycle(plan_5d717f80df5f()),
+        BUILD_FC52CE1EC9F8 => GuardSupport::Lifecycle(plan_fc52ce1ec9f8()),
+        BUILD_82B2B36BB44D => GuardSupport::Lifecycle(plan_82b2b36bb44d()),
         _ => GuardSupport::Absent,
     }
 }
@@ -257,6 +453,12 @@ pub fn analyze_mach_o(
     text: &[u8],
     array: [usize; 4],
 ) -> GuardSupport {
+    if matches!(
+        build,
+        BUILD_5D717F80DF5F | BUILD_FC52CE1EC9F8 | BUILD_82B2B36BB44D
+    ) {
+        return for_build(build);
+    }
     let Some((ldset_index, tamper_latch_rva)) = find_tamper_latch(text_rva, text) else {
         return for_build(build);
     };
@@ -267,6 +469,7 @@ pub fn analyze_mach_o(
     }
     match for_build(build) {
         GuardSupport::Reseal(preset) => GuardSupport::Reseal(preset),
+        GuardSupport::Lifecycle(preset) => GuardSupport::Lifecycle(preset),
         GuardSupport::Absent | GuardSupport::UnsupportedLatch { .. } => {
             GuardSupport::UnsupportedLatch { tamper_latch_rva }
         }
@@ -939,7 +1142,7 @@ fn guard_matches_live_run(
 
 fn read_guard_snapshot(
     reader: &Reader,
-    plan: &IntegrityPlan,
+    plan: &LiveRunLayout,
     run: usize,
 ) -> io::Result<GuardSnapshot> {
     let container = run
@@ -985,6 +1188,17 @@ fn read_guard_snapshot(
 pub fn verify_live_run(
     reader: &Reader,
     plan: &IntegrityPlan,
+    run: usize,
+    hero: usize,
+    count: usize,
+    selected: usize,
+) -> bool {
+    verify_live_run_layout(reader, &plan.into(), run, hero, count, selected)
+}
+
+pub(crate) fn verify_live_run_layout(
+    reader: &Reader,
+    plan: &LiveRunLayout,
     run: usize,
     hero: usize,
     count: usize,
@@ -1231,6 +1445,39 @@ mod tests {
                 tamper_latch_rva: 0x1167c
             }
         );
+    }
+
+    #[test]
+    fn new_reborn_build_uses_lifecycle_even_if_dynamic_scan_changes() {
+        let words = [0x9000_0088u32, 0x9119_f108, 0xb820_3108, 0xd65f_03c0];
+        let text = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            analyze_mach_o(
+                BUILD_5D717F80DF5F,
+                0x1000,
+                &text,
+                [0x2150, 0x1468, 0x1460, 0x2e98],
+            ),
+            GuardSupport::Lifecycle(plan_5d717f80df5f())
+        );
+        assert_eq!(
+            analyze_mach_o(
+                BUILD_5D717F80DF5F,
+                0x1000,
+                &[],
+                [0x2150, 0x1468, 0x1460, 0x2e98],
+            ),
+            GuardSupport::Lifecycle(plan_5d717f80df5f())
+        );
+        let layout = LiveRunLayout::from(&plan_5d717f80df5f());
+        assert_eq!(layout.session_guard_offset, 0x68c0);
+        assert_eq!(layout.session_run_offset, 0x1c8);
+        assert_eq!(layout.twin_vec_offset, 0xb0);
+        assert_eq!(layout.player_identity_offset, Some(0xf0));
+        assert!(guard_lifecycle("unknown_build").is_none());
     }
 
     #[test]

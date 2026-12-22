@@ -12,11 +12,12 @@ use sha2::{Digest, Sha256};
 use crate::{
     diagnostic_log::event,
     integrity,
-    process::{FrozenThreads, GameTarget, Reader, Session, StatWriter},
+    process::{FrozenThreads, GameTarget, Reader, RemoteCalls, Session, StatWriter},
     stat_fields::{self, FIELDS},
 };
 
 mod arm64;
+mod guard_transaction;
 mod rogue;
 
 type Array = [usize; 4]; // selected index, count, vector pointer, stride
@@ -30,6 +31,39 @@ struct Plan {
     stats: usize,
     guards: Vec<Guard>,
     guard: integrity::GuardSupport,
+}
+
+fn live_run_layout(plan: &Plan) -> Option<integrity::LiveRunLayout> {
+    if let Some(guard) = plan.guard.reseal_plan() {
+        return Some(guard.into());
+    }
+    if let integrity::GuardSupport::Lifecycle(guard) = &plan.guard {
+        let (array, name, stats, expected) = match plan.build.as_str() {
+            integrity::BUILD_5D717F80DF5F => (
+                [0x2150, 0x1468, 0x1460, 0x2e98],
+                0x25a8,
+                0x2d40,
+                integrity::plan_5d717f80df5f(),
+            ),
+            integrity::BUILD_FC52CE1EC9F8 => (
+                [0x2190, 0x1928, 0x1920, 0x2f78],
+                0x2658,
+                0x2e20,
+                integrity::plan_fc52ce1ec9f8(),
+            ),
+            integrity::BUILD_82B2B36BB44D => (
+                [0x21b0, 0x1948, 0x1940, 0x3000],
+                0x26d0,
+                0x2ea0,
+                integrity::plan_82b2b36bb44d(),
+            ),
+            _ => return None,
+        };
+        if plan.array == array && plan.name == name && plan.stats == stats && *guard == expected {
+            return Some(guard.into());
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -123,9 +157,48 @@ pub fn analyze_image(blob: &[u8]) -> io::Result<PlanSummary> {
         name: plan.name,
         stats: plan.stats,
         guards: plan.guards.len(),
-        reseal: plan.guard.reseal_plan().is_some(),
+        reseal: plan.guard.supports_reseal(),
         tamper_latch_rva: plan.guard.tamper_latch_rva(),
     })
+}
+
+fn append_code_guard(
+    guards: &mut Vec<Guard>,
+    text_rva: usize,
+    text: &[u8],
+    rva: usize,
+    len: usize,
+) -> io::Result<()> {
+    let offset = rva
+        .checked_sub(text_rva)
+        .ok_or_else(|| io::Error::other("Guard profile code range is outside executable text."))?;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| io::Error::other("Invalid guard profile code range."))?;
+    let bytes = text
+        .get(offset..end)
+        .ok_or_else(|| io::Error::other("Guard profile code range is outside executable text."))?;
+    guards.push((rva, bytes.to_vec()));
+    Ok(())
+}
+
+fn append_lifecycle_guards(
+    guards: &mut Vec<Guard>,
+    text_rva: usize,
+    text: &[u8],
+    lifecycle: &integrity::GuardLifecycle,
+) -> io::Result<()> {
+    for rva in [lifecycle.check_rva, lifecycle.hide_rva, lifecycle.idle_rva] {
+        append_code_guard(guards, text_rva, text, rva, 16)?;
+    }
+    for range in &lifecycle.code_ranges {
+        let len = range
+            .end
+            .checked_sub(range.start)
+            .ok_or_else(|| io::Error::other("Invalid guard profile code range."))?;
+        append_code_guard(guards, text_rva, text, range.start, len)?;
+    }
+    Ok(())
 }
 
 fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
@@ -171,6 +244,17 @@ fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
         .collect();
     let digest = format!("{:x}", Sha256::digest(blob));
     let build: String = digest[..12].into();
+    let expected_hash = match build.as_str() {
+        integrity::BUILD_5D717F80DF5F => Some(integrity::SHA256_5D717F80DF5F),
+        integrity::BUILD_FC52CE1EC9F8 => Some(integrity::SHA256_FC52CE1EC9F8),
+        integrity::BUILD_82B2B36BB44D => Some(integrity::SHA256_82B2B36BB44D),
+        _ => None,
+    };
+    if expected_hash.is_some_and(|expected| digest != expected) {
+        return Err(io::Error::other(
+            "Game build hash does not match the Guard profile.",
+        ));
+    }
     let guard = integrity::analyze_mach_o(&build, text_rva, text, array);
     if let Some(guard_plan) = guard.reseal_plan() {
         if let Some(off) = guard_plan.seal_rva.checked_sub(text_rva)
@@ -183,6 +267,9 @@ fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
         {
             guards.push((guard_plan.seal_return_rva, bytes.to_vec()));
         }
+    }
+    if let Some(lifecycle) = integrity::guard_lifecycle(&build) {
+        append_lifecycle_guards(&mut guards, text_rva, text, &lifecycle)?;
     }
     Ok(Plan {
         build,
@@ -476,10 +563,7 @@ fn snapshot(
         return Err(RejectReason::BadName);
     }
     let name = name.to_owned();
-    let preferred_identity = plan
-        .guard
-        .reseal_plan()
-        .and_then(|guard| guard.player_identity_offset);
+    let preferred_identity = live_run_layout(plan).and_then(|guard| guard.player_identity_offset);
     let Some((identity_offset, identity)) = discover_identity(&raw, preferred_identity) else {
         return Err(RejectReason::BadIdentity);
     };
@@ -558,10 +642,10 @@ fn try_candidate(
     }
     match snapshot(reader, plan, base, game, header) {
         Ok((address, character)) => {
-            if let Some(guard_plan) = plan.guard.reseal_plan()
-                && !integrity::verify_live_run(
+            if let Some(guard_plan) = live_run_layout(plan)
+                && !integrity::verify_live_run_layout(
                     reader,
-                    guard_plan,
+                    &guard_plan,
                     game,
                     address,
                     character.count,
@@ -663,7 +747,7 @@ pub fn find(session: &Session, stop: &AtomicBool) -> io::Result<Snapshot> {
             session.pid,
             plan.build,
             plan.guards.len(),
-            plan.guard.reseal_plan().is_some(),
+            plan.guard.supports_reseal(),
             started.elapsed().as_millis()
         ),
     );
@@ -889,6 +973,15 @@ pub struct VerifiedStats {
 }
 
 impl VerifiedStats {
+    pub fn write_supported(&self) -> bool {
+        self.rogue.is_some()
+            || match &self.plan.guard {
+                integrity::GuardSupport::UnsupportedLatch { .. } => false,
+                integrity::GuardSupport::Lifecycle(_) => live_run_layout(&self.plan).is_some(),
+                _ => true,
+            }
+    }
+
     pub(super) fn from_rogue(proof: rogue::RogueProof) -> Self {
         Self {
             session: proof.session.clone(),
@@ -926,6 +1019,39 @@ pub struct ApplyOutcome {
 
 fn stat_profile(plan: &Plan, base: usize) -> Option<stat_fields::Profile> {
     match (plan.array, plan.stats) {
+        ([0x2190, 0x1928, 0x1920, 0x2f78], 0x2e20)
+            if plan.build == integrity::BUILD_FC52CE1EC9F8 && plan.name == 0x2658 =>
+        {
+            Some(stat_fields::Profile::MaskedBlock {
+                stats: plan.stats,
+                key_address: base.checked_add(0x0b55_8450)?,
+            })
+        }
+        ([0x21b0, 0x1948, 0x1940, 0x3000], 0x2ea0)
+            if plan.build == integrity::BUILD_82B2B36BB44D && plan.name == 0x26d0 =>
+        {
+            Some(stat_fields::Profile::MaskedBlock {
+                stats: plan.stats,
+                key_address: base.checked_add(0x0918_7840)?,
+            })
+        }
+        ([0x2150, 0x1468, 0x1460, 0x2e98], 0x2d40)
+            if plan.build == integrity::BUILD_5D717F80DF5F && plan.name == 0x25a8 =>
+        {
+            Some(stat_fields::Profile::MaskedBlock {
+                stats: plan.stats,
+                key_address: base.checked_add(0x0b4a_7480)?,
+            })
+        }
+        _ if matches!(
+            plan.build.as_str(),
+            integrity::BUILD_5D717F80DF5F
+                | integrity::BUILD_FC52CE1EC9F8
+                | integrity::BUILD_82B2B36BB44D
+        ) =>
+        {
+            None
+        }
         ([0x2160, 0x1478, 0x1470, 0x2bc0], 0x2a70)
             if plan.build == integrity::BUILD_6E694918ECD1 =>
         {
@@ -974,9 +1100,14 @@ impl VerifiedStats {
                 && character.name == self.name
                 && character.count == self.count
                 && character.index == self.index
-        }) || self.plan.guard.reseal_plan().is_some_and(|guard_plan| {
-            !integrity::verify_live_run(
-                reader, guard_plan, self.game, self.hero, self.count, self.index,
+        }) || live_run_layout(&self.plan).is_some_and(|guard_plan| {
+            !integrity::verify_live_run_layout(
+                reader,
+                &guard_plan,
+                self.game,
+                self.hero,
+                self.count,
+                self.index,
             )
         }) {
             return Err(io::Error::new(
@@ -1017,14 +1148,19 @@ fn freeze_for_reseal<'a>(
     reader: &'a Reader,
     base: usize,
     guard_plan: &integrity::IntegrityPlan,
+    helper: Option<&RemoteCalls<'_>>,
     cancel: &AtomicBool,
 ) -> io::Result<FrozenThreads<'a>> {
     for _ in 0..32 {
         cancelled(cancel)?;
-        let frozen = FrozenThreads::acquire(session, reader)?;
+        let frozen = if let Some(helper) = helper {
+            FrozenThreads::acquire_excluding(session, reader, helper)?
+        } else {
+            FrozenThreads::acquire(session, reader)?
+        };
         if !frozen.any_execution_addr(|addr| {
             integrity::addr_in_guard_critical_section(guard_plan, base, addr)
-        }) {
+        })? {
             return Ok(frozen);
         }
         drop(frozen);
@@ -1089,6 +1225,290 @@ fn reseal_guard(
     )
 }
 
+struct RebornGuardTransaction<'a> {
+    proof: &'a VerifiedStats,
+    reader: &'a Reader,
+    base: usize,
+    plan: integrity::IntegrityPlan,
+    lifecycle: integrity::GuardLifecycle,
+    header: [u8; 24],
+    cancel: &'a AtomicBool,
+    calls: Option<RemoteCalls<'a>>,
+    frozen: Option<FrozenThreads<'a>>,
+    changes: Vec<(stat_fields::Field, u64, u32)>,
+}
+
+impl RebornGuardTransaction<'_> {
+    fn call(&mut self, rva: usize) -> io::Result<()> {
+        let container = self
+            .proof
+            .game
+            .checked_sub(self.plan.session_run_offset)
+            .ok_or_else(|| io::Error::other("Invalid Run address."))?;
+        let guard = container
+            .checked_add(self.plan.session_guard_offset)
+            .ok_or_else(|| io::Error::other("Invalid Guard address."))?;
+        let function = self
+            .base
+            .checked_add(rva)
+            .ok_or_else(|| io::Error::other("Invalid Guard function address."))?;
+        self.calls
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Guard helper is unavailable."))?
+            .call(function, guard, self.proof.game)?;
+        Ok(())
+    }
+
+    fn clean_latch(&self) -> io::Result<()> {
+        let state = integrity::read_latch(
+            self.reader,
+            self.base,
+            &self.proof.plan.build,
+            self.plan.tamper_latch_rva,
+        )?;
+        if !integrity::allows_write(&state) {
+            return Err(io::Error::other("The game integrity latch is not clean."));
+        }
+        Ok(())
+    }
+}
+
+impl guard_transaction::GuardTransaction for RebornGuardTransaction<'_> {
+    fn check(&mut self) -> io::Result<()> {
+        self.call(self.lifecycle.check_rva)?;
+        self.clean_latch()
+    }
+
+    fn write(&mut self) -> io::Result<()> {
+        self.proof
+            .verify_before_write(self.reader, self.header, self.cancel)?;
+        for (field, expected, target) in &self.changes {
+            let position = field.locate(self.reader, self.proof.hero)?;
+            let before = field.read(self.reader, &position)?;
+            if field.display(before) != *expected {
+                return Err(io::Error::other("A stat changed during Guard check."));
+            }
+            let after = field.encode(*target, before, 0)?;
+            self.reader.write_value(position.address, after.bytes())?;
+            if field.read(self.reader, &position)?.bytes() != after.bytes() {
+                return Err(io::Error::other("Stat write verification failed."));
+            }
+        }
+        Ok(())
+    }
+
+    fn seal(&mut self) -> io::Result<()> {
+        self.call(self.plan.seal_rva)
+    }
+
+    fn hide(&mut self) -> io::Result<()> {
+        self.call(self.lifecycle.hide_rva)
+    }
+
+    fn verify(&mut self) -> io::Result<()> {
+        self.clean_latch()?;
+        self.proof.verify_owner(self.reader, self.base)?;
+        let container = self.proof.game - self.plan.session_run_offset;
+        let guard = container + self.plan.session_guard_offset;
+        let mut raw = [0; 8];
+        self.reader
+            .read(guard + self.plan.twin_vec_offset + 8, &mut raw)?;
+        let twin = usize::from_le_bytes(raw)
+            .checked_add(
+                self.proof
+                    .index
+                    .checked_mul(self.proof.plan.array[3])
+                    .ok_or_else(|| io::Error::other("Invalid twin player address."))?,
+            )
+            .ok_or_else(|| io::Error::other("Invalid twin player address."))?;
+        self.reader
+            .read(twin + self.proof.identity_offset, &mut raw)?;
+        if usize::from_le_bytes(raw) != self.proof.identity {
+            return Err(io::Error::other("Guard twin identity changed."));
+        }
+        for (field, _, target) in &self.changes {
+            for hero in [self.proof.hero, twin] {
+                let position = field.locate(self.reader, hero)?;
+                let value = field.display(field.read(self.reader, &position)?);
+                if value != u64::from(*target) {
+                    return Err(io::Error::other(format!(
+                        "Guard stat verification failed for {}.",
+                        field.key
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn isolate(&mut self) -> io::Result<()> {
+        let result = self.reader.isolate(&self.proof.session);
+        if let Some(calls) = self.calls.take() {
+            std::mem::forget(calls);
+        }
+        if result.is_err()
+            && let Some(frozen) = self.frozen.take()
+        {
+            std::mem::forget(frozen);
+        }
+        result
+    }
+}
+
+fn apply_reborn_guard_transaction(
+    proof: &VerifiedStats,
+    targets: &Targets,
+    cancel: &AtomicBool,
+) -> io::Result<ApplyOutcome> {
+    if live_run_layout(&proof.plan).is_none() {
+        return Err(io::Error::other(
+            "This build has no verified Guard transaction layout.",
+        ));
+    }
+    let integrity::GuardSupport::Lifecycle(plan) = &proof.plan.guard else {
+        return Err(io::Error::other("This build has no Guard transaction."));
+    };
+    let plan = plan.clone();
+    cancelled(cancel)?;
+    let reader = Reader::open(&proof.session)?;
+    reader.ensure_running(&proof.session)?;
+    let base = reader.module_base(&proof.session)?;
+    let profile = stat_profile(&proof.plan, base)
+        .ok_or_else(|| io::Error::other("This build has no verified stat mapping."))?;
+    let groups = stat_fields::groups(&reader, base, profile);
+    proof.verify_owner(&reader, base)?;
+    let mut outcome = ApplyOutcome {
+        values: Values::new(),
+        applied: BTreeSet::new(),
+        skipped: BTreeMap::new(),
+        integrity: None,
+    };
+    if !groups
+        .fields(profile)
+        .any(|field| targets.contains_key(field.key))
+    {
+        return Err(io::Error::other(
+            "The requested stats have no verified instruction mapping on this build.",
+        ));
+    }
+    for field in &FIELDS {
+        if targets.contains_key(field.key) && groups.map_field(profile, *field).is_none() {
+            outcome
+                .skipped
+                .insert(field.key, "Field proof failed.".into());
+        }
+    }
+    let mut changes = Vec::new();
+    for field in groups.fields(profile) {
+        let target = targets.get(field.key).copied();
+        let before = match field
+            .locate(&reader, proof.hero)
+            .and_then(|position| field.read(&reader, &position))
+        {
+            Ok(before) => before,
+            Err(error) => {
+                if target.is_some() {
+                    outcome.skipped.insert(field.key, error.to_string());
+                }
+                continue;
+            }
+        };
+        let value = field.display(before);
+        outcome.values.insert(field.key, value);
+        let Some(target) = target else { continue };
+        let after = match field.encode(target, before, 0) {
+            Ok(after) => after,
+            Err(error) => {
+                outcome.skipped.insert(field.key, error.to_string());
+                continue;
+            }
+        };
+        if before.bytes() != after.bytes() {
+            changes.push((field, value, target));
+        }
+        outcome.applied.insert(field.key);
+    }
+    if changes.is_empty() {
+        let state = integrity::read_latch(&reader, base, &proof.plan.build, plan.tamper_latch_rva)?;
+        if !integrity::allows_write(&state) {
+            return Err(io::Error::other("The game integrity latch is not clean."));
+        }
+        return Ok(outcome);
+    }
+    let _writer = StatWriter::open(&proof.session)?;
+    let lifecycle = integrity::guard_lifecycle(&proof.plan.build)
+        .ok_or_else(|| io::Error::other("Guard lifecycle is unavailable."))?;
+    proof.verify_owner(&reader, base)?;
+    let return_pc = base
+        .checked_add(plan.seal_return_rva)
+        .ok_or_else(|| io::Error::other("Invalid Guard return address."))?;
+    let idle_pc = base
+        .checked_add(lifecycle.idle_rva)
+        .ok_or_else(|| io::Error::other("Invalid Guard helper address."))?;
+    let mut instruction = [0; 4];
+    reader.read(return_pc, &mut instruction)?;
+    if u32::from_le_bytes(instruction) != integrity::SEAL_RETURN_INSTRUCTION {
+        return Err(io::Error::other("Guard return point changed."));
+    }
+    reader.read(idle_pc, &mut instruction)?;
+    if u32::from_le_bytes(instruction) != 0x1400_0000 {
+        return Err(io::Error::other("Guard helper entry point changed."));
+    }
+    let calls = reader.remote_pthread(&proof.session, return_pc, idle_pc)?;
+    let setup = (|| {
+        let frozen = freeze_for_reseal(&proof.session, &reader, base, &plan, Some(&calls), cancel)?;
+        let header = proof.verify_owner(&reader, base)?;
+        let before =
+            integrity::read_latch(&reader, base, &proof.plan.build, plan.tamper_latch_rva)?;
+        if !integrity::allows_write(&before) {
+            return Err(io::Error::other("The game integrity latch is not clean."));
+        }
+        Ok((frozen, header, before))
+    })();
+    let (frozen, header, before) = match setup {
+        Ok(setup) => setup,
+        Err(error) => {
+            if let Err(cleanup) = calls.finish_guarded(&proof.session) {
+                return Err(io::Error::other(format!("{error}; {cleanup}")));
+            }
+            return Err(error);
+        }
+    };
+    let tamper_latch_rva = plan.tamper_latch_rva;
+    let mut transaction = RebornGuardTransaction {
+        proof,
+        reader: &reader,
+        base,
+        plan,
+        lifecycle,
+        header,
+        cancel,
+        calls: Some(calls),
+        frozen: Some(frozen),
+        changes,
+    };
+    guard_transaction::run(&mut transaction)?;
+    drop(transaction.frozen.take());
+    if let Some(calls) = transaction.calls.take() {
+        calls.finish_guarded(&proof.session)?;
+    }
+    drop(transaction);
+    outcome.integrity = Some(integrity::observe_latch(
+        &proof.session,
+        base,
+        &proof.plan.build,
+        tamper_latch_rva,
+        before,
+        cancel,
+    )?);
+    for &key in &outcome.applied {
+        if let Some(&value) = targets.get(key) {
+            outcome.values.insert(key, u64::from(value));
+        }
+    }
+    Ok(outcome)
+}
+
 pub fn apply_stats(
     proof: &VerifiedStats,
     targets: &Targets,
@@ -1105,6 +1525,9 @@ pub(crate) fn apply_stats_with_progress(
 ) -> io::Result<ApplyOutcome> {
     if let Some(rogue_proof) = &proof.rogue {
         return rogue::apply_stats(rogue_proof, targets, cancel, notify_waiting);
+    }
+    if matches!(proof.plan.guard, integrity::GuardSupport::Lifecycle(_)) {
+        return apply_reborn_guard_transaction(proof, targets, cancel);
     }
     cancelled(cancel)?;
     let reader = Reader::open(&proof.session)?;
@@ -1145,7 +1568,7 @@ pub(crate) fn apply_stats_with_progress(
     let guard_plan = proof.plan.guard.reseal_plan();
     let reseal = guard_plan.is_some();
     let frozen = guard_plan
-        .map(|gp| freeze_for_reseal(&proof.session, &reader, base, gp, cancel))
+        .map(|gp| freeze_for_reseal(&proof.session, &reader, base, gp, None, cancel))
         .transpose()?;
     let integrity_before = guard_plan
         .map(|gp| integrity::read_latch(&reader, base, &proof.plan.build, gp.tamper_latch_rva))
@@ -1318,6 +1741,272 @@ mod tests {
             stat_profile(&plan, 0),
             Some(stat_fields::Profile::Block { stats: 7408 })
         );
+    }
+
+    #[test]
+    fn new_reborn_build_discovers_and_reads_masked_combat_stats() {
+        masked_player_fixture(
+            integrity::BUILD_5D717F80DF5F,
+            [0x2150, 0x1468, 0x1460, 0x2e98],
+            0x25a8,
+            0x2d40,
+            0x0b4a_7480,
+            integrity::plan_5d717f80df5f(),
+        );
+    }
+
+    #[test]
+    fn fc_build_discovers_masked_player_and_rejects_guard_shadows() {
+        masked_player_fixture(
+            integrity::BUILD_FC52CE1EC9F8,
+            [0x2190, 0x1928, 0x1920, 0x2f78],
+            0x2658,
+            0x2e20,
+            0x0b55_8450,
+            integrity::plan_fc52ce1ec9f8(),
+        );
+    }
+
+    #[test]
+    fn latest_reborn_build_discovers_masked_player_and_rejects_guard_shadows() {
+        masked_player_fixture(
+            integrity::BUILD_82B2B36BB44D,
+            [0x21b0, 0x1948, 0x1940, 0x3000],
+            0x26d0,
+            0x2ea0,
+            0x0918_7840,
+            integrity::plan_82b2b36bb44d(),
+        );
+    }
+
+    fn masked_player_fixture(
+        build: &str,
+        array: Array,
+        name_offset: usize,
+        stats: usize,
+        key_rva: usize,
+        guard_plan: integrity::IntegrityPlan,
+    ) {
+        use std::{collections::hash_map::DefaultHasher, hash::Hasher};
+
+        fn put(raw: &mut [u8], offset: usize, value: u64) {
+            raw[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let session = crate::process::current_session_for_test();
+        let reader = Reader::open(&session).unwrap();
+        let keys = [0u64; 2];
+        let seed = 42u64;
+        let encoded = (0..14u64)
+            .map(|slot| {
+                let mut hasher = DefaultHasher::new();
+                hasher.write_u64(seed);
+                hasher.write_u64(slot);
+                hasher.finish() ^ (25 + slot)
+            })
+            .collect::<Vec<_>>();
+        let name = b"TestHero";
+        let identity = guard_plan.player_identity_offset.unwrap();
+        let descriptor = stats + 64;
+        let mut player = vec![0u8; array[3]];
+        put(&mut player, identity, 0x371a_37e5);
+        put(&mut player, identity + 16, 350);
+        put(&mut player, identity + 32, 350);
+        put(&mut player, name_offset, name.len() as u64);
+        put(&mut player, name_offset + 8, name.as_ptr() as u64);
+        put(&mut player, name_offset + 16, name.len() as u64);
+        put(&mut player, descriptor, encoded.as_ptr() as u64);
+        put(&mut player, descriptor + 8, encoded.len() as u64);
+        put(&mut player, descriptor + 24, seed);
+        let hero = player.as_ptr() as usize;
+        let mut shadow = player.clone();
+        shadow[descriptor..descriptor + 32].fill(0);
+        for slot in 0..14 {
+            let offset = stats + 8 + slot * 4;
+            shadow[offset..offset + 4].copy_from_slice(&(25u32 + slot as u32).to_le_bytes());
+        }
+        let mut arena = vec![0u8; 0x20000];
+        let container = 0x1000;
+        let run = container + guard_plan.session_run_offset;
+        let guard = container + guard_plan.session_guard_offset;
+        let vector = array[2] - 8;
+        let mirror = guard_plan.twin_mirror_offset;
+        put(&mut arena, container, 1);
+        put(&mut arena, run + vector, 1);
+        put(&mut arena, run + array[2], hero as u64);
+        put(&mut arena, run + array[1], 1);
+        put(&mut arena, guard, 1);
+        put(&mut arena, guard + guard_plan.twin_armed_offset, 1);
+        for offset in [guard + guard_plan.twin_vec_offset, guard + mirror] {
+            put(&mut arena, offset, 1);
+            put(&mut arena, offset + 8, shadow.as_ptr() as u64);
+            put(&mut arena, offset + 16, 1);
+        }
+        let plan = Plan {
+            build: build.into(),
+            array,
+            name: name_offset,
+            stats,
+            guards: vec![],
+            guard: integrity::GuardSupport::Lifecycle(guard_plan.clone()),
+        };
+        let base = keys.as_ptr() as usize - key_rva;
+        let header: [u8; 24] = arena[run + vector..run + vector + 24].try_into().unwrap();
+        let (found, character) =
+            snapshot(&reader, &plan, base, arena.as_ptr() as usize + run, &header)
+                .expect("encrypted stats must not reject the real character");
+        assert_eq!(found, hero);
+        assert_eq!(character.name, "TestHero");
+        let profile = stat_profile(&plan, base).unwrap();
+        let damage = stat_fields::groups(&reader, base, profile)
+            .fields(profile)
+            .find(|field| field.key == "damage")
+            .unwrap();
+        let location = damage.locate(&reader, hero).unwrap();
+        assert_eq!(damage.display(damage.read(&reader, &location).unwrap()), 25);
+        let xp_bonus = stat_fields::groups(&reader, base, profile)
+            .fields(profile)
+            .find(|field| field.key == "xp_bonus")
+            .unwrap();
+        let location = xp_bonus.locate(&reader, hero).unwrap();
+        assert_eq!(
+            xp_bonus.display(xp_bonus.read(&reader, &location).unwrap()),
+            33
+        );
+        let mut seen = BTreeSet::new();
+        let mut matches = BTreeMap::new();
+        let mut rejects = RejectCounts::default();
+        for candidate in [
+            guard + guard_plan.twin_vec_offset - vector,
+            guard + mirror - vector,
+            run,
+        ] {
+            let header = &arena[candidate + vector..candidate + vector + 24];
+            try_candidate(
+                &reader,
+                &plan,
+                &session,
+                base,
+                arena.as_ptr() as usize + candidate,
+                header,
+                &mut seen,
+                &mut matches,
+                &mut rejects,
+            )
+            .unwrap();
+        }
+        assert_eq!(matches.len(), 1);
+        assert!(matches.contains_key(&hero));
+        let integrity::GuardSupport::Lifecycle(mut drifted_guard) = plan.guard.clone() else {
+            unreachable!()
+        };
+        drifted_guard.player_identity_offset = Some(0xf8);
+        let mut changed_layout = plan.clone();
+        changed_layout.guard = integrity::GuardSupport::Lifecycle(drifted_guard);
+        assert!(live_run_layout(&changed_layout).is_none());
+        let mut changed_layout = plan;
+        changed_layout.stats += 4;
+        assert_eq!(stat_profile(&changed_layout, base), None);
+        assert!(live_run_layout(&changed_layout).is_none());
+    }
+
+    #[test]
+    fn installed_fc_build_requires_guard_transaction_and_masked_stats() {
+        let Some(path) = crate::process::default_game_path(GameTarget::Reborn) else {
+            return;
+        };
+        let blob = fs::read(path).unwrap();
+        if !format!("{:x}", Sha256::digest(&blob)).starts_with("fc52ce1ec9f8") {
+            return;
+        }
+        let plan = analyze(&blob, &AtomicBool::new(false)).unwrap();
+        assert!(matches!(plan.guard, integrity::GuardSupport::Lifecycle(_)));
+        assert!(live_run_layout(&plan).is_some());
+        assert!(matches!(
+            stat_profile(&plan, 0x1_0000_0000),
+            Some(stat_fields::Profile::MaskedBlock { stats: 0x2e20, .. })
+        ));
+        let integrity::GuardSupport::Lifecycle(guard) = &plan.guard else {
+            unreachable!()
+        };
+        let (text_rva, text) = arm64::text_section(&blob).unwrap();
+        for range in &guard.critical_ranges {
+            assert!(plan.guards.iter().any(|(rva, bytes)| {
+                *rva == range.start && bytes == &text[range.start - text_rva..range.end - text_rva]
+            }));
+        }
+        assert_eq!(
+            &text[guard.seal_return_rva - text_rva..guard.seal_return_rva - text_rva + 4],
+            &integrity::SEAL_RETURN_INSTRUCTION.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn installed_5d_build_fingerprints_guard_lifecycle_code() {
+        let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame");
+        let Ok(blob) = fs::read(path) else {
+            return;
+        };
+        let digest = format!("{:x}", Sha256::digest(&blob));
+        if !digest.starts_with(integrity::BUILD_5D717F80DF5F) {
+            return;
+        }
+        let (text_rva, text) = arm64::text_section(&blob).unwrap();
+        let lifecycle = integrity::guard_lifecycle(&digest[..12]).unwrap();
+        let mut guards = Vec::new();
+        append_lifecycle_guards(&mut guards, text_rva, text, &lifecycle).unwrap();
+        assert_eq!(guards.len(), lifecycle.code_ranges.len() + 3);
+        for range in lifecycle.code_ranges {
+            assert!(
+                guards
+                    .iter()
+                    .any(|(rva, bytes)| *rva == range.start
+                        && bytes.len() == range.end - range.start)
+            );
+        }
+    }
+
+    #[test]
+    fn new_reborn_build_still_refuses_unsealed_writes() {
+        let session = crate::process::current_session_for_test();
+        let file = fs::metadata(&session.path).unwrap();
+        let proof = VerifiedStats {
+            session,
+            plan: Plan {
+                build: integrity::BUILD_5D717F80DF5F.into(),
+                array: [0x2150, 0x1468, 0x1460, 0x2e98],
+                name: 0x25a8,
+                stats: 0x2d40,
+                guards: vec![],
+                guard: integrity::GuardSupport::UnsupportedLatch {
+                    tamper_latch_rva: integrity::TAMPER_LATCH_RVA_5D717F80DF5F,
+                },
+            },
+            hero: 0,
+            game: 0,
+            identity: 0,
+            identity_offset: 0,
+            count: 1,
+            index: 0,
+            name: "TestHero".into(),
+            stamp: (file.len(), file.modified().ok()),
+            rogue: None,
+        };
+        let targets = Targets::from([("damage", 30)]);
+        assert!(!proof.write_supported());
+        let error = apply_stats(&proof, &targets, &AtomicBool::new(false))
+            .err()
+            .expect("an unverified guard must refuse writes");
+        assert_eq!(
+            error.to_string(),
+            "Build 5d717f80df5f has an unverified integrity guard; refusing unsealed stat write to protect run rewards."
+        );
+        let mut verified = proof;
+        verified.plan.guard = integrity::GuardSupport::Lifecycle(integrity::plan_5d717f80df5f());
+        assert!(verified.write_supported());
+        verified.plan.stats += 4;
+        assert!(!verified.write_supported());
     }
 
     #[test]

@@ -51,6 +51,7 @@ struct SnapshotDTO: Codable {
     var statLayout: String
     var mappedStats: [String]
     var values: [String: UInt64]
+    var writeSupported: Bool
     var proofId: UInt64?
 }
 

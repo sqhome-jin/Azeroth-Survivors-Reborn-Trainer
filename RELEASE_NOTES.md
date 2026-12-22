@@ -1,3 +1,18 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.2.6
+
+- Support Reborn build `82b2b36bb44d` with build-specific player, masked-stat, experience bonus, and Guard lifecycle layouts.
+- Enable text selection and copying for status, discovery, and diagnostics content.
+
+Azeroth Survivor Reborn Trainer for MacOS v1.2.5
+
+- Restore combat-stat writes for Reborn build `fc52ce1ec9f8` with its updated player, encrypted-stat, and Guard layouts.
+- Reuse the check/write/seal/hide transaction and failure isolation; keep unknown guards read-only.
+
+Azeroth Survivor Reborn Trainer for MacOS v1.2.4
+
+- Add combat-stat writes for Reborn build `5d717f80df5f` using its Guard check, seal, and hide lifecycle.
+- Pause the game and require a restart if the new Guard transaction fails; verify rewards through an actual completed run.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.2.3
 
 - Read and write the per-frame encrypted combat stats in Reborn build `6e694918ecd1`, selecting the real player instead of rejecting its zeroed plaintext block.

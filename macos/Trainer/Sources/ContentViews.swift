@@ -162,6 +162,7 @@ struct GameView: View {
             }
         }
         .formStyle(.grouped)
+        .textSelection(.enabled)
         .padding()
     }
 }
@@ -215,7 +216,7 @@ struct StatsView: View {
                             HStack {
                                 Button(store.t("Use maximum", "使用最大值"), action: store.setMaxTarget)
                                 Button(store.t("Apply", "应用"), action: store.applySelected)
-                                    .disabled(store.proofId == nil || store.busyOperation != nil)
+                                    .disabled(store.proofId == nil || !store.writeSupported || store.busyOperation != nil)
                             }
                         }
                         if !store.mappedStats.contains(stat.key), store.proofId != nil {
@@ -231,6 +232,13 @@ struct StatsView: View {
                 }
                 Section(store.t("Discovery", "查找")) {
                     Text(store.statusMessage)
+                    if store.proofId != nil && !store.writeSupported {
+                        Text(store.t(
+                            "Stats can be read, but applying changes is disabled because this build's integrity guard is unverified.",
+                            "可以读取属性，但此版本的完整性保护尚未验证，已禁用属性修改。"
+                        ))
+                        .foregroundStyle(.secondary)
+                    }
                     if let name = store.characterName {
                         LabeledContent(store.t("Character", "角色"), value: name)
                     }
@@ -242,6 +250,7 @@ struct StatsView: View {
                 }
             }
             .formStyle(.grouped)
+            .textSelection(.enabled)
             .frame(minWidth: 280)
         }
         .padding()
@@ -321,6 +330,7 @@ struct DiagnosticsView: View {
             }
         }
         .formStyle(.grouped)
+        .textSelection(.enabled)
         .padding()
         .onAppear(perform: store.refreshDiagnostics)
     }
