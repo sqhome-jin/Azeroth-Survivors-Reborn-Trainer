@@ -238,6 +238,12 @@ pub struct Groups {
 impl Groups {
     pub fn map_field(self, profile: Profile, mut field: Field) -> Option<Field> {
         if field.resource {
+            if field.key == "rerolls"
+                && matches!(profile, Profile::MaskedBlock { stats: 0x2fd8, .. })
+            {
+                field.offset = 0x30d8;
+                return Some(field);
+            }
             if !self.resource
                 || matches!(profile, Profile::Block { .. } | Profile::MaskedBlock { .. })
             {
@@ -610,6 +616,31 @@ mod tests {
             combat
                 .fields(Profile::Current)
                 .all(|field| field.key != "xp_bonus")
+        );
+    }
+
+    #[test]
+    fn latest_masked_profile_maps_verified_reroll_count_only() {
+        let groups = Groups {
+            combat: true,
+            resource: false,
+        };
+        let current = Profile::MaskedBlock {
+            stats: 0x2fd8,
+            key_address: 0,
+        };
+        let rerolls = groups
+            .fields(current)
+            .find(|field| field.key == "rerolls")
+            .expect("latest profile must expose rerolls");
+        assert_eq!(rerolls.offset, 0x30d8);
+        assert!(
+            groups
+                .fields(Profile::MaskedBlock {
+                    stats: 0x2ea0,
+                    key_address: 0,
+                })
+                .all(|field| field.key != "rerolls")
         );
     }
 

@@ -360,11 +360,10 @@ fn crit_anchor(root: Root, tail: &[Op]) -> Option<(usize, usize)> {
         if let Op::LoadW { t, n, offset } = op
             && hero.holds(n)
             && let Some(&Op::AddW {
-                d,
+                d: _,
                 n: source,
                 imm: 8,
             }) = tail.get(position + 1)
-            && d == t
             && source == t
         {
             let stats = offset.checked_sub(16)?;
@@ -798,5 +797,28 @@ mod tests {
             invalid[offset..offset + 4].copy_from_slice(&replacement.to_le_bytes());
             assert!(super::super::analyze(&invalid, &stop).is_err());
         }
+    }
+
+    #[test]
+    fn critical_base_addition_may_use_a_distinct_result_register() {
+        let root = Root {
+            array: [0x21b0, 0x1948, 0x1940, 0x3140],
+            hero: 8,
+            game: 20,
+            length: 7,
+        };
+        let tail = [
+            Op::LoadW {
+                t: 9,
+                n: 8,
+                offset: 0x2fe8,
+            },
+            Op::AddW {
+                d: 24,
+                n: 9,
+                imm: 8,
+            },
+        ];
+        assert_eq!(crit_anchor(root, &tail), Some((0x2fd8, 2)));
     }
 }

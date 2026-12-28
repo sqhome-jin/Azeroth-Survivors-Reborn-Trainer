@@ -11,7 +11,7 @@ Find your character, read current combat stats, and apply individual targets.
 
 ## Interface
 
-The current source version is **1.2.6**. The Stats page chooses values and targets. The Game page selects the game and confirms its executable and process. Status, discovery results, and logs are selectable for copying. The latest release may not include unreleased source changes.
+The current source version is **1.2.7**. The Stats page chooses values and targets. The Game page selects the game and confirms its executable and process. Status, discovery results, and logs are selectable for copying. The latest release may not include unreleased source changes.
 
 ![Stats page: enable stats and set targets](docs/screenshots/stats-en.png)
 
@@ -19,18 +19,18 @@ The current source version is **1.2.6**. The Stats page chooses values and targe
 
 ## Supported game versions
 
-- **Azeroth Survivors: Reborn**: supports **0.8.13** and the builds whose SHA-256 starts with `6e694918ecd1`, `5d717f80df5f`, `fc52ce1ec9f8`, and `82b2b36bb44d`; writes on the last three also verify the full SHA-256.
+- **Azeroth Survivors: Reborn**: supports **0.8.13** and the builds whose SHA-256 starts with `6e694918ecd1`, `5d717f80df5f`, `fc52ce1ec9f8`, `82b2b36bb44d`, and `ef6845c3703d`; writes on the last four also verify the full SHA-256.
 - **Azeroth Survivors** (`wenilla_rogue`): combat stat changes using native recomputation support the game build whose SHA-256 starts with `0da44cc5b45c`. Other builds will not call unverified native game functions.
 
 **Find** analyses the selected game executable and locates the current character and stats in memory. Each game has its own discovery and write pipeline.
 
 Version 1.2.3 supports newer Reborn's critical-strike bonus call and per-frame encrypted stats, decoding reads and preserving the encrypted format on writes. This fixes `Player array unavailable` and rejection of the real player. Success is reported only when a character and verified stats are found. Build `6e694918ecd1` uses a separately verified Guard layout: Find filters stale stack frames and Guard shadow copies, while Apply pauses game threads and reseals changes through the game's own guard. If the process is already marked, the trainer refuses to write and asks you to restart the game first. Unverified guards still refuse writes.
 
-On `5d717f80df5f`, `fc52ce1ec9f8`, and `82b2b36bb44d`, writes run Guard check, stat writes, seal, and hide in sequence. Each build has independently verified player, encrypted-stat, and Guard layouts. If the transaction fails, the trainer attempts to pause the game and asks you to quit and restart it. Upgrades and buffs can also change the chosen stat values. Rewards require verification through a complete game.
+On `5d717f80df5f`, `fc52ce1ec9f8`, `82b2b36bb44d`, and `ef6845c3703d`, writes run Guard check, stat writes, seal, and hide in sequence. Each build has independently verified player, encrypted-stat, and Guard layouts. If the transaction fails, the trainer attempts to pause the game and asks you to quit and restart it. Upgrades and buffs can also change the chosen stat values. Rewards require verification through a complete game.
 
 ## Stats you can change
 
-On Reborn 0.8.13 and builds `6e694918ecd1`, `5d717f80df5f`, `fc52ce1ec9f8`, and `82b2b36bb44d` the trainer can read and write:
+On Reborn 0.8.13 and builds `6e694918ecd1`, `5d717f80df5f`, `fc52ce1ec9f8`, `82b2b36bb44d`, and `ef6845c3703d` the trainer can read and write:
 
 | Stat | Range |
 | --- | --- |
@@ -47,7 +47,7 @@ On Reborn 0.8.13 and builds `6e694918ecd1`, `5d717f80df5f`, `fc52ce1ec9f8`, and 
 | Extra targets | 0–32 |
 | Luck bonus | 0–9999% |
 
-Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each of those needs a verified mapping for the build, and on the Reborn builds above they show as unavailable. On a verified Reborn build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
+Cooldown reduction, Echo chance, current health, maximum health, run gold, and rerolls are also listed. Each needs a build-specific verified mapping; rerolls are verified for `ef6845c3703d`, while other unverified fields are shown as unavailable. On a verified Reborn build, current health follows maximum health. Echo chance also needs an Echo effect that is already active in the run.
 
 The verified Azeroth Survivors build has separate stat mappings, including cooldown reduction, Echo chance, health, run gold, and rerolls; the interface shows which fields are available. Combat stats are applied through the game's modifiers and recomputation. Game caps still apply, and a fixed modifier may result in a different final value after upgrades or buffs.
 

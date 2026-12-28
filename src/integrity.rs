@@ -22,6 +22,9 @@ pub const SHA256_FC52CE1EC9F8: &str =
 pub const BUILD_82B2B36BB44D: &str = "82b2b36bb44d";
 pub const SHA256_82B2B36BB44D: &str =
     "82b2b36bb44d7fad4d6341dd9c4ad9f7103ddc61d56fc89c5034731aa9a25553";
+pub const BUILD_EF6845C3703D: &str = "ef6845c3703d";
+pub const SHA256_EF6845C3703D: &str =
+    "ef6845c3703d2c424239f0064001bdde6f138c1467f193808ae2c4d9fc682d30";
 
 pub const TAMPER_LATCH_RVA_5D717F80DF5F: usize = 0x0b4b_b1d4;
 pub const GUARD_CHECK_RVA_5D717F80DF5F: usize = 0x068d_95bc;
@@ -136,6 +139,7 @@ pub(crate) fn guard_lifecycle(build: &str) -> Option<GuardLifecycle> {
         ),
         BUILD_FC52CE1EC9F8 => (plan_fc52ce1ec9f8(), 0x06a7_7ccc, 0x06a7_7384, 0x0583_9824),
         BUILD_82B2B36BB44D => (plan_82b2b36bb44d(), 0x0581_67cc, 0x0581_5e6c, 0x04ff_6390),
+        BUILD_EF6845C3703D => (plan_ef6845c3703d(), 0x0579_9800, 0x0579_8ea4, 0x050d_10b4),
         _ => return None,
     };
     Some(GuardLifecycle {
@@ -144,6 +148,29 @@ pub(crate) fn guard_lifecycle(build: &str) -> Option<GuardLifecycle> {
         idle_rva,
         code_ranges: plan.critical_ranges,
     })
+}
+
+pub(crate) fn plan_ef6845c3703d() -> IntegrityPlan {
+    IntegrityPlan {
+        tamper_latch_rva: 0x0923_a0e0,
+        seal_rva: 0x0579_936c,
+        seal_return_rva: 0x0579_9758,
+        session_guard_offset: 0x69c0,
+        session_run_offset: 0xa0,
+        session_mode: SessionMode::PairAt { offset: 0 },
+        twin_armed_offset: 0xa8,
+        twin_vec_offset: 0xb8,
+        twin_mirror_offset: 0x1a08,
+        twin_selected_offset: 0x2280,
+        player_identity_offset: Some(0x108),
+        critical_ranges: vec![
+            0x04e9_b180..0x04e9_b23c,
+            0x04e9_b264..0x04e9_b5a0,
+            0x0579_1e68..0x0579_1f98,
+            0x0579_3514..0x0579_c000,
+            0x057c_8200..0x057c_9000,
+        ],
+    }
 }
 
 pub(crate) fn plan_82b2b36bb44d() -> IntegrityPlan {
@@ -406,6 +433,7 @@ pub fn for_build(build: &str) -> GuardSupport {
         BUILD_5D717F80DF5F => GuardSupport::Lifecycle(plan_5d717f80df5f()),
         BUILD_FC52CE1EC9F8 => GuardSupport::Lifecycle(plan_fc52ce1ec9f8()),
         BUILD_82B2B36BB44D => GuardSupport::Lifecycle(plan_82b2b36bb44d()),
+        BUILD_EF6845C3703D => GuardSupport::Lifecycle(plan_ef6845c3703d()),
         _ => GuardSupport::Absent,
     }
 }
@@ -455,7 +483,7 @@ pub fn analyze_mach_o(
 ) -> GuardSupport {
     if matches!(
         build,
-        BUILD_5D717F80DF5F | BUILD_FC52CE1EC9F8 | BUILD_82B2B36BB44D
+        BUILD_5D717F80DF5F | BUILD_FC52CE1EC9F8 | BUILD_82B2B36BB44D | BUILD_EF6845C3703D
     ) {
         return for_build(build);
     }

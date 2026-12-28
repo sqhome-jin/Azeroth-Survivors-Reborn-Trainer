@@ -51,6 +51,11 @@ fn main() {
                 .next()
                 .map(|value| reborn_trainer::process::GameTarget::parse(&value))
                 .unwrap_or_default();
+            let stat = match args.next().as_deref() {
+                Some("rerolls") => "rerolls",
+                Some("xp_bonus") => "xp_bonus",
+                _ => "damage",
+            };
             let games = reborn_trainer::process::discover(target).expect("discover");
             let session = games
                 .select(None, None)
@@ -70,16 +75,16 @@ fn main() {
             };
             let current = snapshot
                 .values
-                .get("damage")
+                .get(stat)
                 .copied()
-                .expect("damage was not mapped");
+                .expect("selected stat was not mapped");
             let target = if current < 9999 {
                 current + 1
             } else {
                 current - 1
             };
             let mut targets = reborn_trainer::hunt::Targets::new();
-            targets.insert("damage", u32::try_from(target).expect("damage fits"));
+            targets.insert(stat, u32::try_from(target).expect("stat fits"));
             match reborn_trainer::hunt::apply_stats(proof, &targets, &stop) {
                 Ok(outcome) => {
                     let integrity = outcome
@@ -92,9 +97,9 @@ fn main() {
                             )
                         })
                         .unwrap_or_else(|| "none".into());
-                    println!("probe damage={current}->{target} {integrity}");
+                    println!("probe {stat}={current}->{target} {integrity}");
                     let refreshed = reborn_trainer::hunt::find(&session, &stop);
-                    targets.insert("damage", u32::try_from(current).expect("damage fits"));
+                    targets.insert(stat, u32::try_from(current).expect("stat fits"));
                     let restored = reborn_trainer::hunt::apply_stats(proof, &targets, &stop)
                         .expect("restore damage");
                     assert!(
@@ -112,17 +117,14 @@ fn main() {
                         "integrity changed during restoration"
                     );
                     assert_eq!(
-                        refreshed.expect("refind").values.get("damage").copied(),
+                        refreshed.expect("refind").values.get(stat).copied(),
                         Some(target),
-                        "damage did not persist after the integrity observation window"
+                        "stat did not persist after the integrity observation window"
                     );
                     let restored_snapshot =
                         reborn_trainer::hunt::find(&session, &stop).expect("refind restored");
-                    assert_eq!(
-                        restored_snapshot.values.get("damage").copied(),
-                        Some(current)
-                    );
-                    println!("restored damage={current}");
+                    assert_eq!(restored_snapshot.values.get(stat).copied(), Some(current));
+                    println!("restored {stat}={current}");
                 }
                 Err(error) => {
                     eprintln!("reseal probe failed: {error}");

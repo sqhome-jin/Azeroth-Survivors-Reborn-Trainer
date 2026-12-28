@@ -1,3 +1,8 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.2.7
+
+- Restore Reborn build `ef6845c3703d` discovery when the critical-strike base addition uses a separate result register.
+- Add the build-specific encrypted player and Guard transaction layout, including experience gain and rerolls.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.2.6
 
 - Support Reborn build `82b2b36bb44d` with build-specific player, masked-stat, experience bonus, and Guard lifecycle layouts.

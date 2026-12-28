@@ -57,6 +57,12 @@ fn live_run_layout(plan: &Plan) -> Option<integrity::LiveRunLayout> {
                 0x2ea0,
                 integrity::plan_82b2b36bb44d(),
             ),
+            integrity::BUILD_EF6845C3703D => (
+                [0x21b0, 0x1948, 0x1940, 0x3140],
+                0x2808,
+                0x2fd8,
+                integrity::plan_ef6845c3703d(),
+            ),
             _ => return None,
         };
         if plan.array == array && plan.name == name && plan.stats == stats && *guard == expected {
@@ -248,6 +254,7 @@ fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
         integrity::BUILD_5D717F80DF5F => Some(integrity::SHA256_5D717F80DF5F),
         integrity::BUILD_FC52CE1EC9F8 => Some(integrity::SHA256_FC52CE1EC9F8),
         integrity::BUILD_82B2B36BB44D => Some(integrity::SHA256_82B2B36BB44D),
+        integrity::BUILD_EF6845C3703D => Some(integrity::SHA256_EF6845C3703D),
         _ => None,
     };
     if expected_hash.is_some_and(|expected| digest != expected) {
@@ -1035,6 +1042,14 @@ fn stat_profile(plan: &Plan, base: usize) -> Option<stat_fields::Profile> {
                 key_address: base.checked_add(0x0918_7840)?,
             })
         }
+        ([0x21b0, 0x1948, 0x1940, 0x3140], 0x2fd8)
+            if plan.build == integrity::BUILD_EF6845C3703D && plan.name == 0x2808 =>
+        {
+            Some(stat_fields::Profile::MaskedBlock {
+                stats: plan.stats,
+                key_address: base.checked_add(0x0922_7d60)?,
+            })
+        }
         ([0x2150, 0x1468, 0x1460, 0x2e98], 0x2d40)
             if plan.build == integrity::BUILD_5D717F80DF5F && plan.name == 0x25a8 =>
         {
@@ -1048,6 +1063,7 @@ fn stat_profile(plan: &Plan, base: usize) -> Option<stat_fields::Profile> {
             integrity::BUILD_5D717F80DF5F
                 | integrity::BUILD_FC52CE1EC9F8
                 | integrity::BUILD_82B2B36BB44D
+                | integrity::BUILD_EF6845C3703D
         ) =>
         {
             None
@@ -1776,6 +1792,18 @@ mod tests {
             0x2ea0,
             0x0918_7840,
             integrity::plan_82b2b36bb44d(),
+        );
+    }
+
+    #[test]
+    fn ef_build_discovers_masked_player_and_rejects_guard_shadows() {
+        masked_player_fixture(
+            integrity::BUILD_EF6845C3703D,
+            [0x21b0, 0x1948, 0x1940, 0x3140],
+            0x2808,
+            0x2fd8,
+            0x0922_7d60,
+            integrity::plan_ef6845c3703d(),
         );
     }
 
