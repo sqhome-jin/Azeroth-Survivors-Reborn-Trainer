@@ -118,7 +118,16 @@ pub struct IntegrityPlan {
     pub twin_mirror_offset: usize,
     pub twin_selected_offset: usize,
     pub player_identity_offset: Option<usize>,
+    pub(crate) masked_key_rva: Option<usize>,
+    pub(crate) lifecycle: Option<LifecycleRvas>,
     pub critical_ranges: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LifecycleRvas {
+    pub check_rva: usize,
+    pub hide_rva: usize,
+    pub idle_rva: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,24 +139,7 @@ pub(crate) struct GuardLifecycle {
 }
 
 pub(crate) fn guard_lifecycle(build: &str) -> Option<GuardLifecycle> {
-    let (plan, check_rva, hide_rva, idle_rva) = match build {
-        BUILD_5D717F80DF5F => (
-            plan_5d717f80df5f(),
-            GUARD_CHECK_RVA_5D717F80DF5F,
-            GUARD_HIDE_RVA_5D717F80DF5F,
-            GUARD_IDLE_RVA_5D717F80DF5F,
-        ),
-        BUILD_FC52CE1EC9F8 => (plan_fc52ce1ec9f8(), 0x06a7_7ccc, 0x06a7_7384, 0x0583_9824),
-        BUILD_82B2B36BB44D => (plan_82b2b36bb44d(), 0x0581_67cc, 0x0581_5e6c, 0x04ff_6390),
-        BUILD_EF6845C3703D => (plan_ef6845c3703d(), 0x0579_9800, 0x0579_8ea4, 0x050d_10b4),
-        _ => return None,
-    };
-    Some(GuardLifecycle {
-        check_rva,
-        hide_rva,
-        idle_rva,
-        code_ranges: plan.critical_ranges,
-    })
+    for_build(build).lifecycle()
 }
 
 pub(crate) fn plan_ef6845c3703d() -> IntegrityPlan {
@@ -163,6 +155,12 @@ pub(crate) fn plan_ef6845c3703d() -> IntegrityPlan {
         twin_mirror_offset: 0x1a08,
         twin_selected_offset: 0x2280,
         player_identity_offset: Some(0x108),
+        masked_key_rva: Some(0x0922_7d60),
+        lifecycle: Some(LifecycleRvas {
+            check_rva: 0x0579_9800,
+            hide_rva: 0x0579_8ea4,
+            idle_rva: 0x050d_10b4,
+        }),
         critical_ranges: vec![
             0x04e9_b180..0x04e9_b23c,
             0x04e9_b264..0x04e9_b5a0,
@@ -186,6 +184,12 @@ pub(crate) fn plan_82b2b36bb44d() -> IntegrityPlan {
         twin_mirror_offset: 0x1a08,
         twin_selected_offset: 0x2280,
         player_identity_offset: Some(0x108),
+        masked_key_rva: Some(0x0918_7840),
+        lifecycle: Some(LifecycleRvas {
+            check_rva: 0x0581_67cc,
+            hide_rva: 0x0581_5e6c,
+            idle_rva: 0x04ff_6390,
+        }),
         critical_ranges: vec![
             0x04e7_8720..0x04e7_87e8,
             0x04e7_880c..0x04e7_8b00,
@@ -207,6 +211,12 @@ pub(crate) fn plan_fc52ce1ec9f8() -> IntegrityPlan {
         twin_mirror_offset: 0x19e0,
         twin_selected_offset: 0x2258,
         player_identity_offset: Some(0x108),
+        masked_key_rva: Some(0x0b55_8450),
+        lifecycle: Some(LifecycleRvas {
+            check_rva: 0x06a7_7ccc,
+            hide_rva: 0x06a7_7384,
+            idle_rva: 0x0583_9824,
+        }),
         critical_ranges: vec![
             0x050f_0d8c..0x050f_0f40,
             0x0583_93d8..0x0583_9880,
@@ -254,6 +264,12 @@ pub(crate) fn plan_5d717f80df5f() -> IntegrityPlan {
         twin_mirror_offset: 0x1520,
         twin_selected_offset: 0x2218,
         player_identity_offset: Some(0xf0),
+        masked_key_rva: Some(0x0b4a_7480),
+        lifecycle: Some(LifecycleRvas {
+            check_rva: GUARD_CHECK_RVA_5D717F80DF5F,
+            hide_rva: GUARD_HIDE_RVA_5D717F80DF5F,
+            idle_rva: GUARD_IDLE_RVA_5D717F80DF5F,
+        }),
         critical_ranges: vec![
             0x050f_15c8..0x050f_177c,
             0x0583_9e4c..0x0583_a2f4,
@@ -349,6 +365,27 @@ impl GuardSupport {
             Self::UnsupportedLatch { tamper_latch_rva } => Some(*tamper_latch_rva),
         }
     }
+
+    pub(crate) fn lifecycle(&self) -> Option<GuardLifecycle> {
+        let plan = match self {
+            Self::Lifecycle(plan) => plan,
+            Self::Absent | Self::Reseal(_) | Self::UnsupportedLatch { .. } => return None,
+        };
+        let lifecycle = plan.lifecycle?;
+        Some(GuardLifecycle {
+            check_rva: lifecycle.check_rva,
+            hide_rva: lifecycle.hide_rva,
+            idle_rva: lifecycle.idle_rva,
+            code_ranges: plan.critical_ranges.clone(),
+        })
+    }
+
+    pub(crate) fn masked_key_rva(&self) -> Option<usize> {
+        match self {
+            Self::Reseal(plan) | Self::Lifecycle(plan) => plan.masked_key_rva,
+            Self::Absent | Self::UnsupportedLatch { .. } => None,
+        }
+    }
 }
 
 pub fn plan_085() -> IntegrityPlan {
@@ -366,6 +403,8 @@ pub fn plan_085() -> IntegrityPlan {
         twin_mirror_offset: GUARD_TWIN_MIRROR_OFFSET_085,
         twin_selected_offset: GUARD_TWIN_SELECTED_OFFSET_085,
         player_identity_offset: Some(0x108),
+        masked_key_rva: None,
+        lifecycle: None,
         critical_ranges: vec![
             0x063c_0da4..0x063e_2a00,
             0x05f5_596c..0x05f5_59d0,
@@ -388,6 +427,8 @@ pub fn plan_0810() -> IntegrityPlan {
         twin_mirror_offset: GUARD_TWIN_MIRROR_OFFSET_0810,
         twin_selected_offset: GUARD_TWIN_SELECTED_OFFSET_0810,
         player_identity_offset: Some(0xf0),
+        masked_key_rva: None,
+        lifecycle: None,
         critical_ranges: vec![
             0x0680_0f68..0x0681_2000,
             0x0509_bfb0..0x0509_c2b0,
@@ -411,6 +452,8 @@ pub fn plan_0813() -> IntegrityPlan {
         twin_mirror_offset: GUARD_TWIN_MIRROR_OFFSET_0813,
         twin_selected_offset: GUARD_TWIN_SELECTED_OFFSET_0813,
         player_identity_offset: Some(0xf0),
+        masked_key_rva: None,
+        lifecycle: None,
         critical_ranges: vec![
             0x0676_e5a4..0x0677_c808,
             0x050c_71bc..0x050c_74bc,
@@ -453,6 +496,8 @@ pub fn plan_6e694918ecd1() -> IntegrityPlan {
         twin_mirror_offset: 0x1530,
         twin_selected_offset: 0x2228,
         player_identity_offset: Some(0xf0),
+        masked_key_rva: Some(0x0b40_cfa0),
+        lifecycle: None,
         critical_ranges: vec![
             0x06b2_0798..0x06b3_cbe0,
             0x0624_2450..0x0624_3fd4,
@@ -493,7 +538,11 @@ pub fn analyze_mach_o(
     if let Some(decoded) =
         decode_guard_from_text(text_rva, text, array, ldset_index, tamper_latch_rva)
     {
-        return GuardSupport::Reseal(decoded);
+        return if decoded.lifecycle.is_some() {
+            GuardSupport::Lifecycle(decoded)
+        } else {
+            GuardSupport::Reseal(decoded)
+        };
     }
     match for_build(build) {
         GuardSupport::Reseal(preset) => GuardSupport::Reseal(preset),
@@ -558,6 +607,33 @@ fn decode_adrp(rva: usize, word: u32) -> Option<(u8, usize)> {
     Some((rd, page))
 }
 
+fn decode_masked_key_rva(text_rva: usize, text: &[u8], function: usize) -> Option<usize> {
+    let start = (function.checked_sub(text_rva)?) / 4;
+    for idx in start..(start + 64).min(text.len() / 4) {
+        let rva = text_rva + idx * 4;
+        let Some((register, page)) = decode_adrp(rva, word_at(text, idx)?) else {
+            continue;
+        };
+        for lookahead in 1..=4 {
+            let Some(word) = word_at(text, idx + lookahead) else {
+                break;
+            };
+            if word & 0xffc0_03e0 == (0x3dc0_0000 | ((register as u32) << 5)) && word & 31 == 0 {
+                let offset = ((word >> 10) & 0xfff) as usize * 16;
+                return page.checked_add(offset);
+            }
+        }
+    }
+    None
+}
+
+fn find_idle_loop(text_rva: usize, text: &[u8]) -> Option<usize> {
+    text.chunks_exact(4)
+        .enumerate()
+        .find(|(_, bytes)| *bytes == 0x1400_0000u32.to_le_bytes())
+        .map(|(index, _)| text_rva + index * 4)
+}
+
 fn find_tamper_latch(text_rva: usize, text: &[u8]) -> Option<(usize, usize)> {
     let mut matches = Vec::new();
     for (index, chunk) in text.chunks_exact(4).enumerate() {
@@ -598,6 +674,82 @@ fn find_tamper_latch(text_rva: usize, text: &[u8]) -> Option<(usize, usize)> {
         }
     }
     (matches.len() == 1).then(|| matches[0])
+}
+
+fn decode_inline_lifecycle(
+    text_rva: usize,
+    text: &[u8],
+    ldset_rva: usize,
+    bl_calls: &[(usize, usize, usize)],
+) -> Option<InlineLifecycle> {
+    let mut candidates = Vec::new();
+    let mut targets: Vec<usize> = bl_calls
+        .iter()
+        .map(|(_, _, target)| *target)
+        .filter(|target| (ldset_rva.saturating_sub(0x2000)..=ldset_rva).contains(target))
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+
+    for target in targets {
+        let sites: Vec<_> = bl_calls
+            .iter()
+            .filter_map(|(_, site, callee)| (*callee == target).then_some(*site))
+            .collect();
+        let mut layout = None;
+        let mut valid_sites = Vec::new();
+        for site in sites {
+            let offsets = decode_session_offsets(text_rva, text, &[site]);
+            let mode =
+                offsets.and_then(|(_, run)| decode_session_mode(text_rva, text, &[site], run));
+            let Some((offsets, mode)) = offsets.zip(mode) else {
+                continue;
+            };
+            if !(0x100..0x10000).contains(&offsets.0) || offsets.1 > 0x1000 {
+                continue;
+            }
+            if layout.is_some_and(|existing| existing != (offsets, mode)) {
+                layout = None;
+                valid_sites.clear();
+                break;
+            }
+            layout = Some((offsets, mode));
+            valid_sites.push(site);
+        }
+        if let Some(layout) = layout
+            && !valid_sites.is_empty()
+        {
+            candidates.push((target, valid_sites, layout));
+        }
+    }
+
+    let check_index = candidates
+        .iter()
+        .position(|(target, _, _)| (*target..target.saturating_add(0x1000)).contains(&ldset_rva))?;
+    let check_layout = candidates[check_index].2;
+    let group: Vec<_> = candidates
+        .into_iter()
+        .filter(|(_, _, layout)| *layout == check_layout)
+        .map(|(target, sites, _)| (target, sites))
+        .collect();
+    if group.len() < 3 {
+        return None;
+    }
+    let check = group
+        .iter()
+        .filter(|(target, _)| (*target..target.saturating_add(0x1000)).contains(&ldset_rva))
+        .max_by_key(|(target, _)| *target)?;
+    Some(InlineLifecycle {
+        check_rva: check.0,
+        check_sites: check.1.clone(),
+        targets: group,
+    })
+}
+
+struct InlineLifecycle {
+    check_rva: usize,
+    check_sites: Vec<usize>,
+    targets: Vec<(usize, Vec<usize>)>,
 }
 
 fn decode_guard_from_text(
@@ -654,21 +806,67 @@ fn decode_guard_from_text(
         check_rva = Some(candidate_check);
         check_call_sites.push(call_rva);
     }
-    let check_rva = check_rva?;
+    let mut inline_targets = None;
+    let check_rva = if let Some(check_rva) = check_rva {
+        check_rva
+    } else {
+        let inline = decode_inline_lifecycle(text_rva, text, ldset_rva, &bl_calls)?;
+        let check_rva = inline.check_rva;
+        inline_targets = Some(inline.targets);
+        check_call_sites = inline.check_sites;
+        check_rva
+    };
     if check_call_sites.is_empty() || check_rva < text_rva || check_rva >= text_end_rva {
         return None;
     }
 
-    // 2. First in-module `bl` inside `Guard::check` is `compute_integrity`.
+    // 2. Locate `compute_integrity`, which is called from both `Guard::check`
+    // and `Guard::seal`. Newer builds call it twice from check.
     let check_start_idx = (check_rva - text_rva) / 4;
     let mut compute_integrity_rva = None;
-    for idx in check_start_idx..(check_start_idx + 32).min(word_count) {
-        let rva = text_rva + idx * 4;
-        if let Some(target) = decode_bl(rva, word_at(text, idx)?)
-            && (text_rva..text_end_rva).contains(&target)
+    for &(_, rva, target) in &bl_calls {
+        if !(check_rva..check_rva + 0x1000).contains(&rva)
+            || !(text_rva..text_end_rva).contains(&target)
+            || (inline_targets.is_some()
+                && !(ldset_rva.saturating_sub(0x2000)..=ldset_rva).contains(&target))
         {
+            continue;
+        }
+        let check_calls = bl_calls
+            .iter()
+            .filter(|(_, site, callee)| {
+                *callee == target && (check_rva..check_rva + 0x1000).contains(site)
+            })
+            .count();
+        let outside_lifecycle_calls = bl_calls
+            .iter()
+            .filter(|(_, site, callee)| {
+                *callee == target
+                    && !(check_rva..check_rva + 0x1000).contains(site)
+                    && inline_targets.as_ref().is_none_or(|targets| {
+                        targets.iter().any(|(entry, _)| {
+                            *entry != check_rva
+                                && (*entry..entry.saturating_add(0x1000)).contains(site)
+                        })
+                    })
+            })
+            .count();
+        if check_calls >= 2 && outside_lifecycle_calls == 1 {
+            if compute_integrity_rva.is_some_and(|existing| existing != target) {
+                return None;
+            }
             compute_integrity_rva = Some(target);
-            break;
+        }
+    }
+    if compute_integrity_rva.is_none() {
+        for idx in check_start_idx..(check_start_idx + 32).min(word_count) {
+            let rva = text_rva + idx * 4;
+            if let Some(target) = decode_bl(rva, word_at(text, idx)?)
+                && (text_rva..text_end_rva).contains(&target)
+            {
+                compute_integrity_rva = Some(target);
+                break;
+            }
         }
     }
     let compute_integrity_rva = compute_integrity_rva?;
@@ -676,7 +874,7 @@ fn decode_guard_from_text(
     // 3. `compute_integrity` has two callers: `Guard::check` and `Guard::seal`.
     let mut seal_compute_call = None;
     for &(_, rva, target) in &bl_calls {
-        if target == compute_integrity_rva && !(check_rva..check_rva + 0x100).contains(&rva) {
+        if target == compute_integrity_rva && !(check_rva..check_rva + 0x1000).contains(&rva) {
             if seal_compute_call.is_some() {
                 return None;
             }
@@ -686,11 +884,25 @@ fn decode_guard_from_text(
     let seal_compute_call = seal_compute_call?;
 
     // 4. Find `Guard::seal` entry and its `bl` call sites in `Session`.
-    let seal_window = seal_compute_call.saturating_sub(0x40)..=seal_compute_call;
     let mut seal_rva = None;
     let mut seal_call_sites = Vec::new();
-    for &(_, rva, target) in &bl_calls {
-        if seal_window.contains(&target) {
+    if let Some(targets) = &inline_targets {
+        if let Some((target, sites)) = targets
+            .iter()
+            .filter(|(target, _)| {
+                (*target..target.saturating_add(0x1000)).contains(&seal_compute_call)
+            })
+            .max_by_key(|(target, _)| *target)
+        {
+            seal_rva = Some(*target);
+            seal_call_sites = sites.clone();
+        }
+    } else {
+        let seal_window = seal_compute_call.saturating_sub(0x40)..=seal_compute_call;
+        for &(_, rva, target) in &bl_calls {
+            if !seal_window.contains(&target) {
+                continue;
+            }
             if let Some(existing) = seal_rva
                 && existing != target
             {
@@ -707,7 +919,7 @@ fn decode_guard_from_text(
 
     let seal_start_idx = (seal_rva - text_rva) / 4;
     let mut seal_return_rva = None;
-    for idx in seal_start_idx..(seal_start_idx + 96).min(word_count) {
+    for idx in seal_start_idx..(seal_start_idx + 512).min(word_count) {
         if word_at(text, idx)? == SEAL_RETURN_INSTRUCTION {
             seal_return_rva = Some(text_rva + idx * 4);
             break;
@@ -779,7 +991,6 @@ fn decode_guard_from_text(
         if w & 0xffc0_03ff == (0x9100_0000 | (19 << 5))
             && let Some(next_w) = word_at(text, idx + 1)
             && let Some(target) = decode_bl(rva + 4, next_w)
-            && target != compute_integrity_rva
             && (text_rva..text_end_rva).contains(&target)
         {
             twin_armed_offset = Some(((w >> 10) & 0xfff) as usize);
@@ -814,7 +1025,8 @@ fn decode_guard_from_text(
     let guard_lo = twin_hash_rva
         .unwrap_or(seal_rva)
         .min(seal_rva)
-        .min(check_rva);
+        .min(check_rva)
+        .min(compute_integrity_rva);
     let guard_hi = (compute_integrity_rva + 0x8000).min(text_end_rva);
     let mut critical_ranges = Vec::new();
     critical_ranges.push(guard_lo..guard_hi);
@@ -845,6 +1057,22 @@ fn decode_guard_from_text(
         critical_ranges.push(site.saturating_sub(0x30)..(site + 0x30).min(text_end_rva));
     }
 
+    let lifecycle = inline_targets.and_then(|targets| {
+        let mut remaining = targets
+            .into_iter()
+            .filter(|(target, _)| *target != check_rva && *target != seal_rva);
+        let hide_rva = remaining.next()?.0;
+        if remaining.next().is_some() {
+            return None;
+        }
+        Some(LifecycleRvas {
+            check_rva,
+            hide_rva,
+            idle_rva: find_idle_loop(text_rva, text)?,
+        })
+    });
+    let masked_key_rva = decode_masked_key_rva(text_rva, text, compute_integrity_rva);
+
     Some(IntegrityPlan {
         tamper_latch_rva,
         seal_rva,
@@ -857,6 +1085,8 @@ fn decode_guard_from_text(
         twin_mirror_offset,
         twin_selected_offset,
         player_identity_offset,
+        masked_key_rva,
+        lifecycle,
         critical_ranges,
     })
 }
@@ -893,6 +1123,46 @@ fn decode_reg_plus_offset(window: &[u32], pos: usize, dst: u8) -> Option<(u8, us
     None
 }
 
+fn trace_reg_plus_offset(window: &[u32], pos: usize, mut register: u8) -> Option<(u8, usize)> {
+    let mut accumulated = 0usize;
+    for current in (0..=pos).rev() {
+        if let Some((base, offset)) = decode_reg_plus_offset(window, current, register) {
+            return Some((base, accumulated.checked_add(offset)?));
+        }
+        let word = window[current];
+        if word & 0xffe0_0c00 == 0xf840_0c00 && ((word >> 5) & 31) as u8 == register {
+            let mut immediate = ((word >> 12) & 0x1ff) as isize;
+            if immediate & 0x100 != 0 {
+                immediate -= 0x200;
+            }
+            accumulated = accumulated.checked_add_signed(immediate)?;
+            continue;
+        }
+        if word & 0xffe0_ffe0 == 0xaa00_03e0 && (word & 31) as u8 == register {
+            register = ((word >> 16) & 31) as u8;
+            continue;
+        }
+        if (word & 31) as u8 == register {
+            break;
+        }
+    }
+    (accumulated != 0).then_some((register, accumulated))
+}
+
+fn trace_register_alias(window: &[u32], pos: usize, mut register: u8) -> u8 {
+    for current in (0..pos).rev() {
+        let word = window[current];
+        if word & 0xffe0_ffe0 == 0xaa00_03e0 && (word & 31) as u8 == register {
+            register = ((word >> 16) & 31) as u8;
+            continue;
+        }
+        if (word & 31) as u8 == register {
+            break;
+        }
+    }
+    register
+}
+
 fn decode_session_offsets(
     text_rva: usize,
     text: &[u8],
@@ -900,7 +1170,7 @@ fn decode_session_offsets(
 ) -> Option<(usize, usize)> {
     for &site in call_sites {
         let end_idx = (site - text_rva) / 4;
-        let start_idx = end_idx.saturating_sub(16);
+        let start_idx = end_idx.saturating_sub(64);
         let window: Vec<u32> = (start_idx..end_idx)
             .filter_map(|i| word_at(text, i))
             .collect();
@@ -908,18 +1178,18 @@ fn decode_session_offsets(
         let mut run_candidates = Vec::new();
         for pos in 0..window.len() {
             if let Some((base, off)) = decode_reg_plus_offset(&window, pos, 0) {
-                guard_candidate = Some((base, off));
+                guard_candidate = Some((trace_register_alias(&window, pos, base), off));
             }
             if let Some((base, off)) = decode_reg_plus_offset(&window, pos, 1) {
-                run_candidates.push((base, off));
+                run_candidates.push((trace_register_alias(&window, pos, base), off));
             }
             // `csel x1, xzr, xTmp, eq` (`0x9a80_03e1 | (rm << 16)`).
             let w = window[pos];
             if w & 0xffe0_ffff == 0x9a80_03e1 {
                 let rm = ((w >> 16) & 31) as u8;
                 for prev in (0..pos).rev() {
-                    if let Some((base, off)) = decode_reg_plus_offset(&window, prev, rm) {
-                        run_candidates.push((base, off));
+                    if let Some((base, off)) = trace_reg_plus_offset(&window, prev, rm) {
+                        run_candidates.push((trace_register_alias(&window, prev, base), off));
                         break;
                     }
                 }
@@ -1603,5 +1873,43 @@ mod tests {
         );
         assert_eq!(decoded.critical_ranges, preset.critical_ranges);
         let _ = ldset_idx;
+    }
+
+    #[test]
+    fn dynamically_decodes_installed_inline_lifecycle_when_present() {
+        let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Application Support/Azeroth Survivors/AzerothSurvivorsGame");
+        let Ok(blob) = std::fs::read(&path) else {
+            return;
+        };
+        let Some((text_rva, text)) = crate::hunt::text_section_for_test(&blob) else {
+            return;
+        };
+        let Some((_, latch_rva)) = find_tamper_latch(text_rva, text) else {
+            return;
+        };
+        if latch_rva != 0x0941_a1f0 {
+            return;
+        }
+        let support = analyze_mach_o(
+            "unlisted_inline_build",
+            text_rva,
+            text,
+            [0x2278, 0x1a10, 0x1a08, 0x35e8],
+        );
+        let GuardSupport::Lifecycle(plan) = support else {
+            panic!("expected a dynamically decoded lifecycle");
+        };
+        assert_eq!(plan.session_guard_offset, 0x6b90);
+        assert_eq!(plan.session_run_offset, 0xa0);
+        assert_eq!(plan.masked_key_rva, Some(0x0940_7790));
+        assert_eq!(
+            plan.lifecycle,
+            Some(LifecycleRvas {
+                check_rva: 0x056a_134c,
+                hide_rva: 0x056a_09f8,
+                idle_rva: 0x0443_d87c,
+            })
+        );
     }
 }

@@ -63,6 +63,9 @@ fn live_run_layout(plan: &Plan) -> Option<integrity::LiveRunLayout> {
                 0x2fd8,
                 integrity::plan_ef6845c3703d(),
             ),
+            _ if guard.lifecycle.is_some() && guard.masked_key_rva.is_some() => {
+                return Some(guard.into());
+            }
             _ => return None,
         };
         if plan.array == array && plan.name == name && plan.stats == stats && *guard == expected {
@@ -275,7 +278,7 @@ fn analyze(blob: &[u8], stop: &AtomicBool) -> io::Result<Plan> {
             guards.push((guard_plan.seal_return_rva, bytes.to_vec()));
         }
     }
-    if let Some(lifecycle) = integrity::guard_lifecycle(&build) {
+    if let Some(lifecycle) = guard.lifecycle() {
         append_lifecycle_guards(&mut guards, text_rva, text, &lifecycle)?;
     }
     Ok(Plan {
@@ -1080,6 +1083,16 @@ fn stat_profile(plan: &Plan, base: usize) -> Option<stat_fields::Profile> {
             Some(stat_fields::Profile::Original)
         }
         ([4928, 3576, 3568, 7648], 7368) => Some(stat_fields::Profile::Current),
+        (_, stats)
+            if stats.is_multiple_of(4)
+                && (0x100..0x10000).contains(&stats)
+                && plan.guard.masked_key_rva().is_some() =>
+        {
+            Some(stat_fields::Profile::MaskedBlock {
+                stats,
+                key_address: base.checked_add(plan.guard.masked_key_rva()?)?,
+            })
+        }
         // Any other build: the stat block was found by code analysis, so its combat fields follow it.
         (_, stats) if stats.is_multiple_of(4) && (0x100..0x10000).contains(&stats) => {
             Some(stat_fields::Profile::Block { stats })
@@ -1452,7 +1465,11 @@ fn apply_reborn_guard_transaction(
         return Ok(outcome);
     }
     let _writer = StatWriter::open(&proof.session)?;
-    let lifecycle = integrity::guard_lifecycle(&proof.plan.build)
+    let lifecycle = proof
+        .plan
+        .guard
+        .lifecycle()
+        .or_else(|| integrity::guard_lifecycle(&proof.plan.build))
         .ok_or_else(|| io::Error::other("Guard lifecycle is unavailable."))?;
     proof.verify_owner(&reader, base)?;
     let return_pc = base

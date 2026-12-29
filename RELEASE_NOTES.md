@@ -1,3 +1,8 @@
+Azeroth Survivor Reborn Trainer for MacOS v1.2.8
+
+- Dynamically decode newer Reborn Guard check/seal/hide lifecycles, Session offsets, and masked-stat keys instead of relying only on build-specific profiles.
+- Support Reborn 0.8.30 build `9c61e457d49e`, including experience gain and rerolls.
+
 Azeroth Survivor Reborn Trainer for MacOS v1.2.7
 
 - Restore Reborn build `ef6845c3703d` discovery when the critical-strike base addition uses a separate result register.
